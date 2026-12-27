@@ -29,6 +29,9 @@ import androidx.compose.ui.unit.dp
 import androidx.tv.material3.*
 import me.lsong.mytv.ui.video.*
 import me.lsong.mytv.domain.video.*
+import me.lsong.mytv.data.apps.InstalledApp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 import me.lsong.mytv.ui.focus.prepareFocusAt
 import androidx.compose.ui.platform.LocalContext
@@ -100,8 +103,7 @@ internal fun BrowseList(
                     },
                     leadingContent = when {
                         entry is BrowseEntry.Application -> { {
-                            coil.compose.AsyncImage(model = entry.app.icon, contentDescription = null,
-                                contentScale = ContentScale.Fit, modifier = Modifier.size(36.dp))
+                            InstalledAppIcon(entry.app)
                         } }
                         entry is BrowseEntry.Channel && entry.showLogo -> { { ChannelLogo(entry.title, entry.logo, entry.fallbackLogo) } }
                         else -> null
@@ -136,6 +138,20 @@ internal fun Modifier.columnKeys(onLeft: () -> Unit, onRight: () -> Unit): Modif
 }
 
 @Composable
+private fun InstalledAppIcon(app: InstalledApp) {
+    val context = LocalContext.current
+    val icon by produceState<android.graphics.drawable.Drawable?>(null,app.component,app.packageUpdatedAt) {
+        value = withContext(Dispatchers.IO) {
+            try { context.packageManager.getActivityIcon(app.component) }
+            catch (_: android.content.pm.PackageManager.NameNotFoundException) { null }
+            catch (_: SecurityException) { null }
+        }
+    }
+    coil.compose.AsyncImage(model = icon,contentDescription = null,
+        contentScale = ContentScale.Fit,modifier = Modifier.size(36.dp))
+}
+
+@Composable
 private fun ChannelLogo(title: String, url: String?, fallbackUrl: String?) {
     val urls = remember(url,fallbackUrl) { listOfNotNull(url,fallbackUrl).filter(String::isNotBlank).distinct() }
     var index by remember(urls) { mutableIntStateOf(0) }
@@ -143,7 +159,7 @@ private fun ChannelLogo(title: String, url: String?, fallbackUrl: String?) {
     Box(Modifier.size(36.dp).clip(RoundedCornerShape(8.dp)).background(Color(0xFF283544)), contentAlignment = Alignment.Center) {
         if (!loaded) Text(title.take(2), color = Color(0xFFD9E6F5), style = MaterialTheme.typography.labelMedium)
         urls.getOrNull(index)?.let { image ->
-            coil.compose.AsyncImage(model = coil.request.ImageRequest.Builder(LocalContext.current).data(image).crossfade(false).build(),
+            coil.compose.AsyncImage(model = image,
                 contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize().padding(3.dp),
                 onSuccess = { loaded = true }, onError = { index++ })
         }

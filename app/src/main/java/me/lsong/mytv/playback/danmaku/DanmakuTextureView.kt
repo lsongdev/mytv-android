@@ -11,7 +11,7 @@ import android.view.TextureView
  */
 class DanmakuTextureView(context: Context) : TextureView(context), TextureView.SurfaceTextureListener {
 
-    private val engine = DanmakuEngine(PaintTextMeasurer())
+    private var engine = DanmakuEngine(PaintTextMeasurer())
     private var renderThread: DanmakuRenderThread? = null
     private var surface: Surface? = null
 
@@ -28,12 +28,19 @@ class DanmakuTextureView(context: Context) : TextureView(context), TextureView.S
 
     fun submitItems(list: List<DanmakuItem>, clear: Boolean = false) {
         pendingItems = list
-        renderThread?.let { t -> t.post { engine.setItems(list); if (clear) engine.clear() }; t.requestRedraw() }
+        val target = engine
+        renderThread?.let { t -> t.post { target.setItems(list); if (clear) target.clear() }; t.requestRedraw() }
+    }
+
+    fun discardItems() {
+        if (renderThread == null) engine = DanmakuEngine(PaintTextMeasurer())
+        submitItems(emptyList(),clear = true)
     }
 
     fun submitConfig(config: DanmakuEngineConfig) {
         pendingConfig = config
-        renderThread?.let { t -> t.post { engine.setConfig(config) }; t.requestRedraw() }
+        val target = engine
+        renderThread?.let { t -> t.post { target.setConfig(config) }; t.requestRedraw() }
     }
 
     fun submitPlayback(pos: Long, playing: Boolean, speed: Float, preview: Boolean, buffering: Boolean) {
@@ -43,7 +50,8 @@ class DanmakuTextureView(context: Context) : TextureView(context), TextureView.S
 
     /** 硬清屏（弹窗切匹配专用）：回收全部在屏弹幕。 */
     fun submitClear() {
-        renderThread?.let { t -> t.post { engine.clear() }; t.requestRedraw() }
+        val target = engine
+        renderThread?.let { t -> t.post { target.clear() }; t.requestRedraw() }
     }
 
     override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
@@ -64,7 +72,8 @@ class DanmakuTextureView(context: Context) : TextureView(context), TextureView.S
     }
 
     override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
-        renderThread?.let { t -> t.post { engine.setViewport(w, h) }; t.requestRedraw() }
+        val target = engine
+        renderThread?.let { t -> t.post { target.setViewport(w,h) }; t.requestRedraw() }
     }
 
     override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}

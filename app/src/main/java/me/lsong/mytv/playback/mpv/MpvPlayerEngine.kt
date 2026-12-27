@@ -208,17 +208,21 @@ class MpvPlayerEngine(
             mpv.setPropertyString("vo","gpu")
             surfaceAttached = true
             val frame = holder.surfaceFrame
-            if (frame.width() > 0 && frame.height() > 0) surfaceChanged(holder,0,frame.width(),frame.height())
+            if (frame.width() > 0 && frame.height() > 0) setSurfaceSize(frame.width(),frame.height())
             loadPending()
         }
 
         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-            if (!released && holder === attachedView?.holder) mpv.setPropertyString("android-surface-size","${width}x$height")
+            if (!released && holder === attachedView?.holder) setSurfaceSize(width,height)
         }
 
         override fun surfaceDestroyed(holder: SurfaceHolder) {
             if (!released && holder === attachedView?.holder) detachSurface()
         }
+    }
+
+    private fun setSurfaceSize(width: Int,height: Int) {
+        mpv.setPropertyString("android-surface-size","${width}x$height")
     }
 
     private fun detachSurface() {

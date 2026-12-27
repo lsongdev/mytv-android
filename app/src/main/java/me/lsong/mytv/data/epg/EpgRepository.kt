@@ -41,12 +41,15 @@ class EpgRepository(val preferences: LivePreferences, val storage: ProviderStora
     private val mutable = MutableStateFlow(EpgState())
     val state = mutable.asStateFlow()
     private val refresh = MutableStateFlow(0)
-    fun refresh() { refresh.value++ }
+    private data class RefreshPlan(val feeds: List<EpgFeed>, val enabled: Boolean, val hours: Int, val revision: Int)
+
+    fun refresh() { refresh.update { it + 1 } }
     suspend fun observe(catalogs: Flow<List<ProviderLiveCatalog>>) {
         var consumedRevision = 0
-        combine(catalogs,preferences.options,refresh) { sources,options,revision -> Triple(epgFeeds(sources,options),options,revision) }
-            .distinctUntilChanged().collectLatest { (feeds,options,revision) ->
-                if (!options.epgEnabled) { mutable.value = EpgState(); return@collectLatest }
+        combine(catalogs,preferences.options,refresh) { sources,options,revision ->
+            RefreshPlan(if (options.epgEnabled) epgFeeds(sources,options) else emptyList(),options.epgEnabled,options.refreshHours,revision)
+        }.distinctUntilChanged().collectLatest { (feeds,enabled,refreshHours,revision) ->
+                if (!enabled || feeds.isEmpty()) { mutable.value = EpgState(); return@collectLatest }
                 val documents = linkedMapOf<String,EpgDocument>()
                 val documentsMutex = Mutex()
                 val publishMutex = Mutex()
@@ -78,7 +81,9 @@ class EpgRepository(val preferences: LivePreferences, val storage: ProviderStora
                             }
                         }
                     }
-                    mutable.value = EpgState(EpgList(channels), feeds, loading)
+                    val previous = mutable.value.programmes
+                    val guide = if (previous.value == channels) previous else EpgList(channels)
+                    mutable.value = EpgState(guide,feeds,loading)
                 }
                 publish(feeds.isNotEmpty())
                 var force = revision != consumedRevision
@@ -86,7 +91,7 @@ class EpgRepository(val preferences: LivePreferences, val storage: ProviderStora
                 while (currentCoroutineContext().isActive) {
                     val permits = Semaphore(2)
                     suspend fun fetch(targets: List<EpgFeed>) = coroutineScope { targets.map { feed -> launch { permits.withPermit {
-                        val document = try { storage.get(feed.provider,"epg",EpgDocument.serializer(),freshFor = options.refreshHours * 3600_000L,force = force,maxBytes = 32_000_000) {
+                        val document = try { storage.get(feed.provider,"epg",EpgDocument.serializer(),freshFor = refreshHours * 3600_000L,force = force,maxBytes = 32_000_000) {
                             val now = System.currentTimeMillis()
                             client.fetch(MediaEndpoint(feed.url),EpgWindow(now - 86_400_000L,now + 3 * 86_400_000L))
                         } } catch (cancelled: CancellationException) { throw cancelled }
@@ -105,8 +110,8 @@ class EpgRepository(val preferences: LivePreferences, val storage: ProviderStora
                     val refreshAfter = feeds.minOfOrNull { feed ->
                         val status = storage.state(feed.provider)
                         if (status?.error != null) status.retryAt - now
-                        else (status?.successAt?.takeIf { it > 0 } ?: now) + options.refreshHours * 3600_000L - now
-                    } ?: options.refreshHours * 3600_000L
+                        else (status?.successAt?.takeIf { it > 0 } ?: now) + refreshHours * 3600_000L - now
+                    } ?: refreshHours * 3600_000L
                     delay(refreshAfter.coerceAtLeast(15_000))
                 }
             }

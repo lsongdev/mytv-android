@@ -1,6 +1,7 @@
 package me.lsong.mytv.playback.danmaku
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -9,6 +10,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import me.lsong.media.danmaku.DanmakuComment
 import me.lsong.mytv.domain.danmaku.DanmakuRenderSettings
 import me.lsong.mytv.playback.danmaku.DanmakuTextureView
@@ -46,6 +50,16 @@ fun DanmakuOverlay(
             factory = { ctx -> DanmakuTextureView(ctx).also { view = it } },
             modifier = modifier,
         )
+
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
+        DisposableEffect(view,lifecycle) {
+            val renderView = view
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_STOP) renderView?.discardItems()
+            }
+            lifecycle.addObserver(observer)
+            onDispose { lifecycle.removeObserver(observer) }
+        }
 
         // 显示密度：数据层按稳定散列抽样（沿用原口径），再映射成引擎 items。
         // 单趟 mapNotNull：免「filter 中间列表 + 二次遍历」，分片加载每到一块只过一遍累积窗口。

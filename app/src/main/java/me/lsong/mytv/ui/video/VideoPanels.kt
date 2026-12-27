@@ -308,7 +308,7 @@ private fun Modifier.vodLeft(onLeft: () -> Unit): Modifier = onPreviewKeyEvent {
 /** Try the next provider's artwork when its preferred CDN is unavailable. */
 @Composable
 fun VodArtwork(work: VideoWork, modifier: Modifier = Modifier) {
-    val urls = work.variants.map { it.poster }.filter { it.isNotBlank() }.distinct()
+    val urls = remember(work.variants) { work.variants.map { it.poster }.filter { it.isNotBlank() }.distinct() }
     var failed by remember(work.id) { mutableStateOf(emptySet<String>()) }
     var loaded by remember(work.id) { mutableStateOf(false) }
     val url = urls.firstOrNull { it !in failed }
@@ -319,7 +319,7 @@ fun VodArtwork(work: VideoWork, modifier: Modifier = Modifier) {
             Text(if (url == null) "暂无封面" else "加载封面…", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (url != null) AsyncImage(
-            model = ImageRequest.Builder(context).data(url).crossfade(true).build(),
+            model = remember(context,url) { ImageRequest.Builder(context).data(url).crossfade(true).build() },
             contentDescription = work.title, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize(),
             onSuccess = { loaded = true },
             onError = { error ->

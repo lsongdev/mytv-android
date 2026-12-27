@@ -23,8 +23,8 @@ class InstalledAppsTest {
 
     @Test fun remoteOkLaunchesOnlyTheFocusedApp() {
         val apps = listOf(
-            InstalledApp(ComponentName("test.first", "test.first.Main"), "第一个应用", null),
-            InstalledApp(ComponentName("test.second", "test.second.Main"), "第二个应用", null),
+            InstalledApp(ComponentName("test.first", "test.first.Main"), "第一个应用"),
+            InstalledApp(ComponentName("test.second", "test.second.Main"), "第二个应用"),
         )
         val launches = mutableListOf<InstalledApp>()
         var returned = false
@@ -52,7 +52,7 @@ class InstalledAppsTest {
     }
 
     @Test fun detailsShowMetadataAndRequireConfirmationForEachAction() {
-        val app = InstalledApp(ComponentName("test.app", "test.app.Main"), "测试应用", null, "1.2.3")
+        val app = InstalledApp(ComponentName("test.app", "test.app.Main"), "测试应用", "1.2.3")
         val actions = mutableListOf<AppAction>()
         compose.setContent { TvTheme { InstalledAppDetails(app, true, 0, {}, actions::add) } }
         compose.onNodeWithText("test.app").assertIsDisplayed()
@@ -69,14 +69,14 @@ class InstalledAppsTest {
     }
 
     @Test fun systemAppDetailsOfferSystemSettingsInsteadOfUninstall() {
-        val app = InstalledApp(ComponentName("test.system", "test.system.Main"), "系统应用", null, isSystemApp = true)
+        val app = InstalledApp(ComponentName("test.system", "test.system.Main"), "系统应用", isSystemApp = true)
         compose.setContent { TvTheme { InstalledAppDetails(app, true, 0, {}, {}) } }
         compose.onNodeWithTag("drawer-entry:app-action:INFO").assertExists()
         compose.onNodeWithTag("drawer-entry:app-action:UNINSTALL").assertDoesNotExist()
     }
 
     @Test fun preparedAppsSurviveLeavingAndReenteringThePanelWithoutAnotherScan() {
-        val app = InstalledApp(ComponentName("test.ready","test.ready.Main"),"已预热应用",null)
+        val app = InstalledApp(ComponentName("test.ready","test.ready.Main"),"已缓存应用")
         val scans = AtomicInteger()
         val repository = InstalledAppsRepository(load = { scans.incrementAndGet(); listOf(app) })
         var visible by mutableStateOf(true)

@@ -42,6 +42,7 @@ class VideoCatalogRepositoryTest {
         val cancelled = AtomicInteger()
         @Volatile var version = 0
         @Volatile var networkGate: CompletableDeferred<Unit>? = null
+        @Volatile var failedPage: Pair<String,Int>? = null
         override suspend fun cachedCategories(source: ProviderConfig) = listOf(
             ProviderVideoCategory(ProviderRecordRef(source.id,if (source.id == "a") "10" else "90"),"电影"),
             ProviderVideoCategory(ProviderRecordRef(source.id,if (source.id == "a") "20" else "100"),"连续剧"),
@@ -61,6 +62,7 @@ class VideoCatalogRepositoryTest {
             requests += source.id to query
             try { (networkGate ?: gate)?.await(); delay(10) }
             catch (error: CancellationException) { cancelled.incrementAndGet(); throw error }
+            if (failedPage == (source.id to query.page)) error("offline")
             return result(source,query,version)
         }
         override suspend fun details(source: ProviderConfig,remoteId: String): ProviderVideoRecord = error("unused")
@@ -78,6 +80,7 @@ class VideoCatalogRepositoryTest {
         val gate = CompletableDeferred<Unit>(); val ids = Identities(); val client = Client(gate)
         val repo = VideoCatalogRepository(Configuration(),client,ids)
         try {
+            assertEquals(listOf("a","b","disabled"),repo.configured.value.map { it.id })
             assertEquals(0,client.reads.get())
             repo.menuOpened()
             withTimeout(5000) { repo.state.first { it.works.isNotEmpty() } }
@@ -247,6 +250,30 @@ class VideoCatalogRepositoryTest {
             visit(repo,VideoBrowseKey())
             assertEquals(first,repo.state.value.works.single().id)
             assertTrue(repo.state.value.providers.all { it.page == 1 })
+        } finally { repo.close() }
+    }
+
+    @Test fun retryOnlyRequestsThePageThatFailedWithoutResettingOtherSources() = runBlocking {
+        val client = Client()
+        val repo = VideoCatalogRepository(Configuration(),client,Identities())
+        try {
+            repo.start(); ready(repo)
+            client.failedPage = "a" to 2
+            repo.loadMore()
+            val partial = withTimeout(5000) { repo.state.first { !it.loading &&
+                it.providers.any { cursor -> cursor.source.id == "a" && cursor.error != null } &&
+                it.providers.any { cursor -> cursor.source.id == "b" && cursor.page == 2 }
+            } }
+            assertEquals(2,partial.works.size)
+            assertEquals(1,partial.works.last().providerCount)
+            val before = client.requests.size
+            client.failedPage = null
+            repo.retryFailed()
+            val recovered = withTimeout(5000) { repo.state.first { !it.loading &&
+                it.providers.all { cursor -> cursor.page == 2 && cursor.error == null }
+            } }
+            assertEquals(listOf("a" to VideoCatalogQuery(page = 2)),client.requests.drop(before))
+            assertEquals(2,recovered.works.last().providerCount)
         } finally { repo.close() }
     }
 

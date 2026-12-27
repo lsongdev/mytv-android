@@ -76,12 +76,14 @@ internal fun InstalledAppsList(
     onFocused: (String) -> Unit, onLeft: () -> Unit, onLaunch: (InstalledApp) -> Unit, onRight: () -> Unit,
     modifier: Modifier = Modifier, emptyMessage: String = "暂无可启动的应用",
 ) {
+    val entries = remember(apps) { apps.map { BrowseEntry.Application(it) } }
+    val contextKey = remember(apps) { "installed-apps:${apps.joinToString { it.id }}" }
     Column(modifier.fillMaxHeight().testTag("drawer-app-list-column")) {
         ColumnHeading("已安装应用", "${apps.size}")
         BrowseList(
-            entries = apps.map { BrowseEntry.Application(it) },
+            entries = entries,
             selectedId = selectedId,
-            contextKey = "installed-apps:${apps.joinToString { it.id }}",
+            contextKey = contextKey,
             active = active, focusRequest = focusRequest,
             onFocused = onFocused,
             onSelected = { id -> apps.firstOrNull { it.id == id }?.let(onLaunch) },

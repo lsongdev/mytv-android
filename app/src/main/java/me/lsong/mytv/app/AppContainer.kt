@@ -63,10 +63,13 @@ object AppContainer {
     fun startCatalogues() {
         if (!cataloguesStarted.compareAndSet(false,true)) return
         liveCatalog.start(providerConfigs.providers)
-        installedApps.start()
-        appsObserver.start()
         scope.launch { epg.observe(liveCatalog.state.map { it.providers }) }
     }
+    fun appsOpened() {
+        appsObserver.start()
+        installedApps.menuOpened()
+    }
+
     val videoViewModelFactory = viewModelFactory {
         initializer { VideoLibraryViewModel(videoCatalog) }
     }

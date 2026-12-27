@@ -29,8 +29,8 @@ class VideoCatalogRepository(
     val state = mutableState.asStateFlow()
     private val mutableCategories = MutableStateFlow(VideoCategoriesState(loading = true))
     val categories = mutableCategories.asStateFlow()
-    private val mutableConfigured = MutableStateFlow<List<ProviderConfig>>(emptyList())
-    val configured = mutableConfigured.asStateFlow()
+    val configured = configuration.providers.map { all -> all.filter { it.kind == ProviderKind.MAC_CMS } }
+        .stateIn(scope,SharingStarted.WhileSubscribed(5_000),configuration.providers.value.filter { it.kind == ProviderKind.MAC_CMS })
     @Volatile private var enabled = emptyList<ProviderConfig>()
     private var revision = 0
     private var metadataJob: Job? = null
@@ -55,8 +55,7 @@ class VideoCatalogRepository(
     fun start() {
         if (!started.compareAndSet(false,true)) return
         scope.launch {
-            configuration.providers.map { all -> all.filter { it.kind == ProviderKind.MAC_CMS } }.distinctUntilChanged().collect { sources ->
-                mutableConfigured.value = sources
+            configured.collect { sources ->
                 val next = sources.filter { it.isEnabled }
                 if (next != enabled || metadataJob == null) {
                     enabled = next; revision++
@@ -242,7 +241,9 @@ class VideoCatalogRepository(
             item.input = input; item.mergedRevision = version
             item.snapshot = item.snapshot.copy(works = works)
         }
-        item.snapshot = item.snapshot.copy(preparing = item.snapshot.works.isEmpty() && item.snapshot.refreshedAt == 0L && item.snapshot.providers.isNotEmpty()); publish(item)
+        val waitingForFirstPage = item.snapshot.works.isEmpty() && item.snapshot.refreshedAt == 0L && item.snapshot.providers.isNotEmpty()
+        item.snapshot = item.snapshot.copy(preparing = item.loadJob?.isActive == true || waitingForFirstPage)
+        publish(item)
     }
     private fun load(item: Entry,refresh: Boolean = false,force: Boolean = false,retry: Boolean = false,initialOnly: Boolean = false): Job? {
         if (item.loadJob?.isActive == true) return item.loadJob
@@ -286,7 +287,6 @@ class VideoCatalogRepository(
                 supervisorScope { pendingBatch.map { launch { fetch(it) } }.joinAll() }
                 item.mergeJob?.join(); merge(item)
                 if (token != revision) break
-                item.snapshot = item.snapshot.copy(refreshedAt = now(),preparing = false); publish(item)
                 initialPass = false
                 val remaining = batch(item).filter { it.page == 0 }
                 val used = item.snapshot.providers.count { it.page > 0 || it.error != null }
@@ -295,6 +295,9 @@ class VideoCatalogRepository(
                     used < BATCH_SIZE -> remaining.take(BATCH_SIZE-used)
                     else -> emptyList()
                 }
+                if (pendingBatch.isEmpty()) item.loadJob = null
+                item.snapshot = item.snapshot.copy(refreshedAt = now(),preparing = pendingBatch.isNotEmpty())
+                publish(item)
             }
         }
         item.loadJob = task

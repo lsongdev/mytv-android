@@ -4,14 +4,13 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
-import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.provider.Settings
 import java.text.Collator
 
 data class InstalledApp(
-    val component: ComponentName, val title: String, val icon: Drawable?,
-    val versionName: String? = null, val isSystemApp: Boolean = false,
+    val component: ComponentName, val title: String,
+    val versionName: String? = null, val isSystemApp: Boolean = false, val packageUpdatedAt: Long = 0,
 ) {
     val id: String get() = component.flattenToString()
 
@@ -32,12 +31,13 @@ fun loadInstalledApps(context: Context): List<InstalledApp> {
         .distinctBy { it.activityInfo.packageName }
     val collator = Collator.getInstance()
     return activities.map { info ->
+        val packageInfo = runCatching { pm.getPackageInfo(info.activityInfo.packageName,0) }.getOrNull()
         InstalledApp(
             ComponentName(info.activityInfo.packageName, info.activityInfo.name),
             info.loadLabel(pm).toString(),
-            runCatching { info.loadIcon(pm) }.getOrNull(),
-            runCatching { pm.getPackageInfo(info.activityInfo.packageName, 0).versionName }.getOrNull(),
-            info.activityInfo.applicationInfo.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0,
+            versionName = packageInfo?.versionName,
+            isSystemApp = info.activityInfo.applicationInfo.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0,
+            packageUpdatedAt = packageInfo?.lastUpdateTime ?: 0,
         )
     }.sortedWith { a, b -> collator.compare(a.title, b.title).takeIf { it != 0 } ?: a.id.compareTo(b.id) }
 }

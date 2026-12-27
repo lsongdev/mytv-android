@@ -7,7 +7,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class InstalledAppsRepositoryTest {
-    @Test fun startupScansOnceAndFreshMenuOpensReuseTheSnapshot() = runBlocking {
+    @Test fun firstMenuEntryScansOnceAndFreshMenuOpensReuseTheSnapshot() = runBlocking {
         val calls = AtomicInteger()
         val caller = Thread.currentThread()
         val repo = InstalledAppsRepository(load = {
@@ -15,7 +15,9 @@ class InstalledAppsRepositoryTest {
             calls.incrementAndGet(); emptyList()
         })
         try {
-            repo.start(); repo.start()
+            delay(50)
+            assertEquals(0,calls.get())
+            repo.menuOpened(); repo.menuOpened()
             withTimeout(5000) { repo.state.first { it.refreshedAt > 0 } }
             val snapshot = repo.state.value
             repeat(30) { repo.menuOpened(); assertSame(snapshot,repo.state.value) }

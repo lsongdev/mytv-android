@@ -32,11 +32,14 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import me.lsong.mytv.data.live.LiveCatalogRepository
 
 import me.lsong.mytv.ui.browser.ContentDrawerState
+import me.lsong.mytv.ui.navigation.Section
 
 import me.lsong.mytv.playback.rememberPlaybackState
 import me.lsong.mytv.ui.video.VideoLibraryViewModel
@@ -65,14 +68,10 @@ fun AppContent(
 ) {
     val liveSnapshot by liveCatalog.state.collectAsState()
     val installedApps = AppContainer.installedApps
-    val appsSnapshot by installedApps.state.collectAsState()
-    val epg by AppContainer.epg.state.collectAsState()
     val liveOptions by AppContainer.livePreferences.options.collectAsState()
     var epgClock by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(Unit) { while (true) { epgClock = System.currentTimeMillis(); kotlinx.coroutines.delay(30_000) } }
     val videoPlayerState = rememberPlaybackState()
     val danmaku: DanmakuViewModel = viewModel(factory = AppContainer.danmakuViewModelFactory)
-    val danmakuState by danmaku.state.collectAsState()
     var danmakuPanel by remember { mutableStateOf(false) }
     var resumeAfterDanmaku by remember { mutableStateOf(false) }
     var controlsFocusRequest by remember { mutableIntStateOf(0) }
@@ -84,10 +83,7 @@ fun AppContent(
     var restoringPlayback by remember { mutableStateOf(true) }
     var drawerVisible by remember { mutableStateOf(liveCatalog.channels.isEmpty()) }
     LaunchedEffect(drawerVisible) {
-        if (drawerVisible) {
-            liveCatalog.menuOpened()
-            installedApps.menuOpened()
-        }
+        if (drawerVisible) liveCatalog.menuOpened()
     }
     var channelDetailsVisible by remember { mutableStateOf(false) }
     var controlsVisible by remember { mutableStateOf(false) }
@@ -113,6 +109,14 @@ fun AppContent(
         }
     }
 
+    val showingApps = drawerVisible && drawerState.section == Section.APPS && videoPlayerState.isForeground
+    LaunchedEffect(showingApps) { if (showingApps) AppContainer.appsOpened() }
+    val showingGuide = videoPlayerState.isForeground && liveOptions.showProgrammes &&
+        ((drawerVisible && drawerState.section == Section.LIVE) || (controlsVisible && playback.videoSelection == null))
+    LaunchedEffect(showingGuide) {
+        if (showingGuide) while (true) { epgClock = System.currentTimeMillis(); delay(30_000) }
+    }
+
     val showMenu: () -> Unit = {
         controlsVisible = false; channelDetailsVisible = false
         val video = playback.videoSelection
@@ -131,7 +135,7 @@ fun AppContent(
         if (homeRequest > 0 && !restoringPlayback) {
             danmakuPanel = false
             controlsVisible = false; channelDetailsVisible = false; drawerVisible = true
-            drawerState.section = me.lsong.mytv.ui.navigation.Section.APPS
+            drawerState.section = Section.APPS
             drawerState.focusSettings = false
             drawerState.enterColumn(0)
         }
@@ -142,7 +146,7 @@ fun AppContent(
         if (saved != null && playback.restore(saved)) {
             drawerVisible = false
             controlsVisible = saved.paused
-            if (saved.video != null) drawerState.section = me.lsong.mytv.ui.navigation.Section.VIDEOS
+            if (saved.video != null) drawerState.section = Section.VIDEOS
         }
         restoringPlayback = false
         saved?.video?.let { restored -> launch {
@@ -181,7 +185,6 @@ fun AppContent(
             }
             if (event == Lifecycle.Event.ON_RESUME) {
                 danmaku.setForeground(true,videoPlayerState.positionMs)
-                installedApps.menuOpened()
             }
         }
         danmaku.setForeground(videoPlayerState.isForeground,videoPlayerState.positionMs)
@@ -242,35 +245,42 @@ fun AppContent(
 
     PlaybackDanmakuLayer(videoPlayerState, playback.videoSelection, playback.videoSpeed, danmaku,
         visible = !drawerVisible, suspended = danmakuPanel)
-    if (controlsVisible) PlayerControls(
-        videoPlayerState, playback.playingTitle.orEmpty(), playback.videoSelection == null,
-        playback.videoSpeed,
-        onToggle = { if (playback.videoSelection != null) playback.toggleVideoPause() else if (videoPlayerState.isPaused) videoPlayerState.play() else videoPlayerState.pause() },
-        onSpeed = playback::cycleVideoSpeed, onMenu = showMenu, onClose = { controlsVisible = false }, onBack = { controlsVisible = false },
-        onSeek = { target ->
-            videoPlayerState.seekTo(target)
-            if (!restoringPlayback) playback.snapshot()?.copy(positionMs = target)?.let { AppContainer.playbackSessions.save(it) }
-        },
-        resourceLabel = playback.currentChannel.takeIf { playback.videoSelection == null && it.resources.map { it.uri }.size > 1 }?.let {
-            "${it.resources.getOrNull(playback.currentResourceIndex)?.providerName.orEmpty()} · ${playback.currentResourceIndex + 1}/${it.resources.map { it.uri }.size}"
-        },
-        onResource = playback::nextResource,
-        aspectRatioLabel = settingsViewModel.videoPlayerAspectRatio.title,
-        onAspectRatio = settingsViewModel::cycleVideoAspectRatio,
-        liveProgramme = if (playback.videoSelection == null && liveOptions.showProgrammes) {
-            val schedule = with(me.lsong.mytv.domain.epg.EpgList) { epg.programmes.getEpgChannel(playback.currentChannel) }
-            val current = schedule?.programmes?.firstOrNull { epgClock >= it.startAt && epgClock < it.endAt }
-            val next = schedule?.programmes?.firstOrNull { it.startAt > epgClock }
-            listOfNotNull(current?.let { "正在播放 · ${it.title}" }, next?.let { "接下来 · ${it.title}" }).joinToString("    ").takeIf(String::isNotBlank)
-        } else null,
-        restoreFocus = controlsFocusRequest,
-        danmakuLabel = if (playback.videoSelection == null) null else if (!danmakuState.preferences.enabled) "弹幕 · 关" else "弹幕 · ${danmakuState.activeSources.size} 源",
-        onDanmakuToggle = danmaku::toggle,
-        onDanmakuSettings = {
-            resumeAfterDanmaku = !videoPlayerState.isPaused
-            videoPlayerState.pause(); danmakuPanel = true
-        },
-    )
+    if (controlsVisible) {
+        val danmakuLabel by remember(danmaku) {
+            danmaku.state.map { state -> if (!state.preferences.enabled) "弹幕 · 关" else "弹幕 · ${state.activeSources.size} 源" }
+                .distinctUntilChanged()
+        }.collectAsState(initial = "弹幕 · 关")
+        PlayerControls(
+            videoPlayerState, playback.playingTitle.orEmpty(), playback.videoSelection == null,
+            playback.videoSpeed,
+            onToggle = { if (playback.videoSelection != null) playback.toggleVideoPause() else if (videoPlayerState.isPaused) videoPlayerState.play() else videoPlayerState.pause() },
+            onSpeed = playback::cycleVideoSpeed, onMenu = showMenu, onClose = { controlsVisible = false }, onBack = { controlsVisible = false },
+            onSeek = { target ->
+                videoPlayerState.seekTo(target)
+                if (!restoringPlayback) playback.snapshot()?.copy(positionMs = target)?.let { AppContainer.playbackSessions.save(it) }
+            },
+            resourceLabel = playback.currentChannel.takeIf { playback.videoSelection == null && it.resources.map { it.uri }.size > 1 }?.let {
+                "${it.resources.getOrNull(playback.currentResourceIndex)?.providerName.orEmpty()} · ${playback.currentResourceIndex + 1}/${it.resources.map { it.uri }.size}"
+            },
+            onResource = playback::nextResource,
+            aspectRatioLabel = settingsViewModel.videoPlayerAspectRatio.title,
+            onAspectRatio = settingsViewModel::cycleVideoAspectRatio,
+            liveProgramme = if (playback.videoSelection == null && liveOptions.showProgrammes) {
+                val epg by AppContainer.epg.state.collectAsState()
+                val schedule = with(me.lsong.mytv.domain.epg.EpgList) { epg.programmes.getEpgChannel(playback.currentChannel) }
+                val current = schedule?.programmes?.firstOrNull { epgClock >= it.startAt && epgClock < it.endAt }
+                val next = schedule?.programmes?.firstOrNull { it.startAt > epgClock }
+                listOfNotNull(current?.let { "正在播放 · ${it.title}" }, next?.let { "接下来 · ${it.title}" }).joinToString("    ").takeIf(String::isNotBlank)
+            } else null,
+            restoreFocus = controlsFocusRequest,
+            danmakuLabel = danmakuLabel.takeIf { playback.videoSelection != null },
+            onDanmakuToggle = danmaku::toggle,
+            onDanmakuSettings = {
+                resumeAfterDanmaku = !videoPlayerState.isPaused
+                videoPlayerState.pause(); danmakuPanel = true
+            },
+        )
+    }
 
     androidx.compose.animation.AnimatedVisibility(visible = danmakuPanel,
         enter = androidx.compose.animation.slideInHorizontally { it },
@@ -283,10 +293,14 @@ fun AppContent(
     }
 
     VisibilityContainer({ drawerVisible && !channelDetailsVisible }) {
+        val apps = if (drawerState.section == Section.APPS) installedApps.state.collectAsState().value
+            else remember { me.lsong.mytv.data.apps.InstalledAppsSnapshot() }
+        val programmes = if (drawerState.section == Section.LIVE) AppContainer.epg.state.collectAsState().value.programmes
+            else remember { me.lsong.mytv.domain.epg.EpgList() }
         ContentDrawer(
             catalog = liveSnapshot.catalog,
             providerCount = liveSnapshot.providers.size,
-            apps = appsSnapshot, onRefreshApps = installedApps::refresh,
+            apps = apps, onRefreshApps = installedApps::refresh,
             playingChannel = playback.currentChannel.takeIf { it.resources.map { it.uri }.isNotEmpty() && playback.videoSelection == null },
             state = drawerState,
             onPlay = { channel ->
@@ -302,7 +316,7 @@ fun AppContent(
             },
             playingVideo = playback.videoSelection,
             nowPlayingTitle = playback.playingTitle,
-            epg = epg.programmes, liveOptions = liveOptions, nowMs = epgClock,
+            epg = programmes, liveOptions = liveOptions, nowMs = if (drawerState.section == Section.LIVE) epgClock else 0,
         )
     }
 

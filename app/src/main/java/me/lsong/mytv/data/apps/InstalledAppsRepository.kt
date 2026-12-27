@@ -20,7 +20,7 @@ class InstalledAppsRepository(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     private val started = AtomicBoolean()
     private val revisions = MutableStateFlow(0L)
-    private val mutable = MutableStateFlow(InstalledAppsSnapshot())
+    private val mutable = MutableStateFlow(InstalledAppsSnapshot(loading = true))
     val state = mutable.asStateFlow()
     fun start() {
         if (!started.compareAndSet(false,true)) return
@@ -39,7 +39,10 @@ class InstalledAppsRepository(
         }
     }
     fun refresh() { revisions.update { it + 1 } }
-    fun menuOpened() { if (now() - state.value.refreshedAt >= FRESH_FOR && !state.value.loading) refresh() }
+    fun menuOpened() {
+        start()
+        if (now() - state.value.refreshedAt >= FRESH_FOR && !state.value.loading) refresh()
+    }
     override fun close() { scope.cancel() }
     private companion object { const val FRESH_FOR = 60_000L }
 }

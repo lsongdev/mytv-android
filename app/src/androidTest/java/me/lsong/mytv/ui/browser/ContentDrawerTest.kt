@@ -187,7 +187,7 @@ class ContentDrawerTest {
     @Test fun applicationsEntryOpensListAndLeftRestoresNavigation() {
         val state = ContentDrawerState(null)
         val preparedApps = me.lsong.mytv.data.apps.InstalledAppsSnapshot(apps = listOf(
-            me.lsong.mytv.data.apps.InstalledApp(android.content.ComponentName("test.ready","test.ready.Main"),"已预热应用",null),
+            me.lsong.mytv.data.apps.InstalledApp(android.content.ComponentName("test.ready","test.ready.Main"),"已缓存应用"),
         ))
         compose.setContent { TvTheme {
             ContentDrawer(mergeLiveCatalogs(emptyList()), null, state, {}, {}, {}, apps = preparedApps)
