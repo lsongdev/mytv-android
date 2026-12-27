@@ -85,7 +85,6 @@ fun AppContent(
     var drawerVisible by remember { mutableStateOf(liveCatalog.channels.isEmpty()) }
     LaunchedEffect(drawerVisible) {
         if (drawerVisible) {
-            videoLibrary.menuOpened()
             liveCatalog.menuOpened()
             installedApps.menuOpened()
         }

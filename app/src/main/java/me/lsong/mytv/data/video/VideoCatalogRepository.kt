@@ -6,15 +6,13 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import me.lsong.mytv.domain.identity.CatalogIdentityStore
 import me.lsong.mytv.domain.provider.*
 import me.lsong.mytv.domain.video.*
 
-/** Application-owned prepared catalogues. Selection only reads an immutable snapshot. */
+/** Application-owned, on-demand catalogue windows. Selection reads an immutable snapshot. */
 class VideoCatalogRepository(
     private val configuration: ProviderConfigRepository,
     private val client: VideoCatalogProvider,
@@ -36,20 +34,18 @@ class VideoCatalogRepository(
     @Volatile private var enabled = emptyList<ProviderConfig>()
     private var revision = 0
     private var metadataJob: Job? = null
-    private var warmJob: Job? = null
-    private val rawPages = linkedMapOf<Address,Pair<Long,VideoPage>>()
-    private val requests = mutableMapOf<Address,Deferred<VideoPage>>()
+    private var selectionJob: Job? = null
     private var access = 0L
 
     private data class Address(val source: ProviderConfig,val query: VideoCatalogQuery)
+    private data class CachedPage(val items: List<ProviderVideoRecord>, val weight: Long)
     private class Entry(val key: VideoBrowseKey) {
         @Volatile var snapshot = VideoCatalogSnapshot(key = key)
-        val pages = linkedMapOf<Address,VideoPage>()
-        val merging = Mutex()
+        val pages = linkedMapOf<Address,CachedPage>()
+        val failedPages = mutableMapOf<Pair<String,String?>,Int>()
         var input = emptyList<ProviderVideoRecord>()
         var hydrated = false
         var loadJob: Job? = null
-        var background = false
         var mergeJob: Job? = null
         var dataRevision = 0
         var mergedRevision = 0
@@ -64,13 +60,12 @@ class VideoCatalogRepository(
                 val next = sources.filter { it.isEnabled }
                 if (next != enabled || metadataJob == null) {
                     enabled = next; revision++
-                    metadataJob?.cancel(); warmJob?.cancel()
+                    metadataJob?.cancel(); selectionJob?.cancel()
                     entries.values.forEach { it.loadJob?.cancel(); it.mergeJob?.cancel() }
-                    requests.values.forEach { it.cancel() }; requests.clear(); rawPages.clear(); entries.clear()
+                    entries.clear()
                     mutableCategories.value = VideoCategoriesState(loading = true)
                     mutableState.value = VideoCatalogSnapshot(key = selected.value)
-                    val latest = entry(VideoBrowseKey())
-                    scope.launch { hydrate(latest); load(latest,background = false) }
+                    activate(selected.value)
                     loadCategories(force = false)
                 }
             }
@@ -81,7 +76,7 @@ class VideoCatalogRepository(
     fun selectCategory(id: String?) {
         if (id != null && categories.value.groups.none { it.id == id }) return
         val current = selected.value
-        if (id == current.categoryId) return
+        if (id == current.categoryId && current.query.isEmpty()) return
         select(VideoBrowseKey(categoryId = id))
     }
     fun selectFilter(id: String?) {
@@ -91,8 +86,11 @@ class VideoCatalogRepository(
         if (id != current.filterId) select(current.copy(filterId = id))
     }
     fun restoreBrowse(key: VideoBrowseKey) {
-        val group = categories.value.groups.firstOrNull { it.id == key.categoryId }
+        start()
+        val metadata = categories.value
+        val group = metadata.groups.firstOrNull { it.id == key.categoryId }
         val target = when {
+            group == null && metadata.loading -> key
             key.categoryId != null && group == null -> VideoBrowseKey()
             key.filterId != null && group?.filters?.none { it.id == key.filterId } != false -> key.copy(filterId = null)
             else -> key
@@ -105,31 +103,65 @@ class VideoCatalogRepository(
         val cached = entries[key]?.snapshot
         mutableState.value = cached?.let { if (it.refreshedAt == 0L && it.works.isEmpty()) it.copy(preparing = true) else it }
             ?: describe(key)
-        scope.launch {
-            val item = entry(key); item.used = ++access
-            hydrate(item)
-            if (item.background && item.loadJob?.isActive == true) {
-                item.loadJob?.cancel(); item.loadJob = null
-                item.snapshot = item.snapshot.copy(providers = item.snapshot.providers.map { it.copy(loading = false) })
-            }
+        start()
+        scope.launch { if (selected.value == key) activate(key, settle = true) }
+    }
+
+    private fun activate(key: VideoBrowseKey, settle: Boolean = false) {
+        selectionJob?.cancel()
+        entries.values.filter { it.key != key }.forEach(::cancelLoad)
+        selectionJob = scope.launch {
+            val cached = entries[key]
+            if (settle && cached?.snapshot?.refreshedAt == null) delay(120)
+            if (selected.value != key) return@launch
+            val item = entry(key)
+            item.used = ++access
+            evict(item)
             publish(item)
-            if (item.snapshot.refreshedAt == 0L) load(item,background = false)
-            else if (now()-item.snapshot.refreshedAt >= FRESH_FOR) load(item,refresh = true)
-            else if (item.snapshot.providers.any { it.page == 0 && it.error == null }) load(item,initialOnly = true)
-            else load(item,initialOnly = true)
-            evict()
+            if (key.categoryId != null && targets(key).isEmpty() && categories.value.loading) return@launch
+            if (item.loadJob?.isActive == true) return@launch
+            hydrate(item)
+            if (selected.value != key) return@launch
+            when {
+                item.snapshot.refreshedAt == 0L -> load(item)
+                now() - item.snapshot.refreshedAt >= FRESH_FOR -> load(item, refresh = true)
+                else -> load(item, initialOnly = true)
+            }
         }
     }
 
-    fun menuOpened() { start(); val key = selected.value; scope.launch {
-        entries[key]?.let { item -> if (now()-item.snapshot.refreshedAt >= FRESH_FOR) load(item,refresh = true) }
-    } }
-    fun refresh() { val key = selected.value; scope.launch { loadCategories(force = true); load(entry(key),refresh = true,force = true) } }
-    fun retryFailed() { val key = selected.value; scope.launch {
+    private fun cancelLoad(item: Entry) {
+        if (item.loadJob?.isActive != true) return
+        item.loadJob?.cancel()
+        item.loadJob = null
+        item.snapshot = item.snapshot.copy(providers = item.snapshot.providers.map { it.copy(loading = false) })
+    }
+
+    fun menuOpened() {
+        val alreadyStarted = started.get()
+        start()
+        if (alreadyStarted) scope.launch { activate(selected.value) }
+    }
+
+    fun refresh() = runSelected { item ->
+        selectionJob?.cancel()
+        cancelLoad(item)
         loadCategories(force = true)
-        load(entry(key),retry = true,force = true)
-    } }
-    fun loadMore() { val key = selected.value; scope.launch { load(entry(key)) } }
+        load(item, refresh = true, force = true)
+    }
+
+    fun retryFailed() = runSelected { item ->
+        loadCategories(force = true)
+        load(item, retry = true, force = true)
+    }
+
+    fun loadMore() = runSelected { item -> if (item.hydrated) load(item) }
+
+    private fun runSelected(action: (Entry) -> Unit) {
+        val key = selected.value
+        scope.launch { if (selected.value == key) action(entry(key)) }
+    }
+
     fun snapshot(key: VideoBrowseKey): VideoCatalogSnapshot? = entries[key]?.snapshot
     suspend fun searchProvider(source: ProviderConfig,title: String) = network.withPermit { client.page(source,VideoCatalogQuery(keyword = title)) }
     suspend fun details(source: ProviderConfig,id: String) = client.details(source,id)
@@ -164,49 +196,34 @@ class VideoCatalogRepository(
         if (item.snapshot.providers.none { it.source == address.source && it.categoryId == address.query.categoryId }) return
         val query = normalizeVideoText(item.key.query)
         val relevant = if (query.isBlank()) page.items else page.items.filter { normalizeVideoText(it.title).contains(query) }
-        val value = page.copy(items = relevant)
-        if (item.pages[address] != value) { item.pages[address] = value; item.dataRevision++ }
+        if (item.pages[address]?.items != relevant) {
+            item.pages[address] = CachedPage(relevant, relevant.sumOf(::recordWeight))
+            item.dataRevision++
+            evict(item)
+        }
         val total = maxOf(page.pageCount,address.query.page)
         if (item.pages.keys.removeAll { it.source == address.source && it.query.categoryId == address.query.categoryId && it.query.page > total }) item.dataRevision++
+        val cursorKey = address.source.id to address.query.categoryId
+        if (page.error == null) item.failedPages.remove(cursorKey) else item.failedPages[cursorKey] = address.query.page
         progress(item,address.source.id to address.query.categoryId) { cursor ->
             cursor.copy(page = maxOf(cursor.page,address.query.page).coerceAtMost(total),pages = total,error = page.error)
         }
     }
     private suspend fun hydrate(item: Entry) {
         if (item.hydrated) return
-        item.hydrated = true
-        val token = revision
-        val cursors = batch(item)
+        val cursors = batch(item).filter { it.page == 0 }
         val cached = coroutineScope { cursors.map { cursor -> async {
             val address = Address(cursor.source,VideoCatalogQuery(item.key.query,1,cursor.categoryId))
-            val value = rawPages[address]?.second ?: runCatching { client.cachedPage(cursor.source,address.query) }.getOrNull()
+            val value = try { network.withPermit { client.cachedPage(cursor.source,address.query) } }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { null }
             address to value
         } }.awaitAll() }
-        if (revision != token || entries[item.key] !== item) return
-        cached.forEach { (address,page) -> if (page != null) {
-            val fresh = rawPages[address]?.takeIf { it.first > 0 }?.second
-            if (address !in rawPages) rawPages[address] = 0L to page
-            accept(item,address,fresh ?: page,fromCache = true)
-        } }
+        currentCoroutineContext().ensureActive()
+        if (entries[item.key] !== item || selected.value != item.key) return
+        item.hydrated = true
+        cached.forEach { (address,page) -> if (page != null) accept(item,address,page,fromCache = true) }
         merge(item)
-    }
-    private suspend fun page(address: Address,force: Boolean): VideoPage {
-        if (!force) rawPages[address]?.takeIf { now()-it.first < FRESH_FOR }?.let { return it.second }
-        val existing = requests[address]
-        if (existing != null) return existing.await()
-        val token = revision
-        val task = scope.async(start = CoroutineStart.LAZY) {
-            try {
-                network.withPermit { client.page(address.source,address.query,force) }.also {
-                    if (token == revision) {
-                        rawPages[address] = now() to it
-                        while (rawPages.size > 160) rawPages.remove(rawPages.keys.first())
-                    }
-                }
-            } finally { if (token == revision) requests.remove(address) }
-        }
-        requests[address] = task; task.start()
-        return task.await()
     }
 
     private fun scheduleMerge(item: Entry) {
@@ -214,21 +231,20 @@ class VideoCatalogRepository(
         item.snapshot = item.snapshot.copy(preparing = true); publish(item)
         item.mergeJob = scope.launch { delay(100); merge(item) }
     }
-    private suspend fun merge(item: Entry) = item.merging.withLock {
-        val token = revision
-        while (item.dataRevision != item.mergedRevision) {
+    private fun merge(item: Entry) {
+        if (entries[item.key] !== item) return
+        if (item.dataRevision != item.mergedRevision) {
             val version = item.dataRevision
             val input = item.snapshot.providers.flatMap { cursor -> item.pages.entries
                 .filter { it.key.source == cursor.source && it.key.query.categoryId == cursor.categoryId }
                 .sortedBy { it.key.query.page }.flatMap { it.value.items } }.distinctBy { it.ref }
-            val works = if (input == item.input) item.snapshot.works else withContext(Dispatchers.Default) { VideoAggregator.merge(input,identities) }
-            if (token != revision || entries[item.key] !== item) return@withLock
+            val works = if (input == item.input) item.snapshot.works else VideoAggregator.merge(input,identities)
             item.input = input; item.mergedRevision = version
             item.snapshot = item.snapshot.copy(works = works)
         }
         item.snapshot = item.snapshot.copy(preparing = item.snapshot.works.isEmpty() && item.snapshot.refreshedAt == 0L && item.snapshot.providers.isNotEmpty()); publish(item)
     }
-    private fun load(item: Entry,refresh: Boolean = false,force: Boolean = false,retry: Boolean = false,background: Boolean = false,initialOnly: Boolean = false): Job? {
+    private fun load(item: Entry,refresh: Boolean = false,force: Boolean = false,retry: Boolean = false,initialOnly: Boolean = false): Job? {
         if (item.loadJob?.isActive == true) return item.loadJob
         val pending = when {
             initialOnly -> batch(item).filter { it.page == 0 }.take((BATCH_SIZE-item.snapshot.providers.count { it.page > 0 || it.error != null }).coerceAtLeast(0))
@@ -236,28 +252,38 @@ class VideoCatalogRepository(
             refresh || item.snapshot.refreshedAt == 0L -> item.snapshot.providers.let { if (item.key.categoryId == null) it else it.take(BATCH_SIZE) }
             else -> batch(item)
         }
-        if (pending.isEmpty()) { item.snapshot = item.snapshot.copy(preparing = false,refreshedAt = now()); publish(item); return null }
+        if (pending.isEmpty()) {
+            item.snapshot = item.snapshot.copy(preparing = false)
+            publish(item)
+            return null
+        }
         val token = revision
-        item.background = background
         item.snapshot = item.snapshot.copy(preparing = item.snapshot.works.isEmpty())
+        item.hydrated = true
         val task = scope.launch {
             var pendingBatch = pending
             var initialPass = refresh || item.snapshot.refreshedAt == 0L
             while (pendingBatch.isNotEmpty() && token == revision && currentCoroutineContext().isActive) {
                 pendingBatch.forEach { cursor -> progress(item,cursor.key) { it.copy(loading = true,error = null) } }
                 suspend fun fetch(cursor: VideoProviderProgress) {
-                    val number = if (initialPass) 1 else if (retry) cursor.page.coerceAtLeast(1) else cursor.page+1
+                    val number = if (retry) item.failedPages[cursor.key] ?: 1 else if (initialPass) 1 else cursor.page+1
                     val address = Address(cursor.source,VideoCatalogQuery(item.key.query,number,cursor.categoryId))
                     try {
-                        val result = page(address,force)
-                        if (token != revision) return
+                        val result = network.withPermit { client.page(address.source,address.query,force) }
+                        currentCoroutineContext().ensureActive()
+                        if (token != revision || selected.value != item.key) return
                         accept(item,address,result)
                         if (item.dataRevision != item.mergedRevision) scheduleMerge(item)
                     } catch (cancelled: CancellationException) { throw cancelled }
-                    catch (_: Exception) { if (token == revision) progress(item,cursor.key) { it.copy(error = "加载失败") } }
+                    catch (_: Exception) {
+                        if (token == revision) {
+                            item.failedPages[cursor.key] = number
+                            progress(item,cursor.key) { it.copy(error = "加载失败") }
+                        }
+                    }
                     if (token == revision) progress(item,cursor.key) { it.copy(loading = false) }
                 }
-                if (background) pendingBatch.forEach { fetch(it) } else supervisorScope { pendingBatch.map { launch { fetch(it) } }.joinAll() }
+                supervisorScope { pendingBatch.map { launch { fetch(it) } }.joinAll() }
                 item.mergeJob?.join(); merge(item)
                 if (token != revision) break
                 item.snapshot = item.snapshot.copy(refreshedAt = now(),preparing = false); publish(item)
@@ -270,7 +296,6 @@ class VideoCatalogRepository(
                     else -> emptyList()
                 }
             }
-            evict()
         }
         item.loadJob = task
         return task
@@ -299,10 +324,11 @@ class VideoCatalogRepository(
                             val allowed = wanted.map { it.key }.toSet()
                             if (item.pages.keys.removeAll { (it.source.id to it.query.categoryId) !in allowed }) { item.dataRevision++; scheduleMerge(item) }
                             publish(item)
-                            if (item.key == selected.value) load(item,initialOnly = true)
+                            item.failedPages.keys.retainAll(allowed)
+                            item.hydrated = false
+                            if (item.key == selected.value && item.loadJob?.isActive != true) activate(item.key)
                         }
                     }
-                    warm(groups)
                 }
                 val key = selected.value
                 if (!loading && key.categoryId != null) {
@@ -312,7 +338,9 @@ class VideoCatalogRepository(
                 }
             }
             coroutineScope { sources.map { source -> launch {
-                runCatching { client.cachedCategories(source) }.getOrNull()?.let { records[source.id] = it }
+                try { client.cachedCategories(source)?.let { records[source.id] = it } }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { }
             } }.joinAll() }
             publishMetadata(sources.isNotEmpty())
             supervisorScope { sources.map { source -> launch {
@@ -324,27 +352,36 @@ class VideoCatalogRepository(
             publishMetadata(false)
         }
     }
-    private fun warm(groups: List<VideoCategoryGroup>) {
-        warmJob?.cancel()
-        warmJob = scope.launch {
-            val keys = listOf(VideoBrowseKey()) + groups.map { VideoBrowseKey(it.id) }
-            // Disk restoration for every primary catalogue precedes network prefetch.
-            keys.forEach { key -> hydrate(entry(key)) }
-            keys.forEach { key ->
-                val item = entry(key)
-                if (item.snapshot.refreshedAt == 0L && key != selected.value) load(item,background = true)?.join()
+    private fun recordWeight(item: ProviderVideoRecord): Long =
+        256L + 2L * (item.ref.remoteId.length + item.title.length + item.year.length + item.category.length +
+            item.area.length + item.poster.length + item.summary.length + item.remarks.length +
+            item.doubanId.length + item.version.length)
+
+    private fun evict(active: Entry) {
+        while (entries.size > MAX_ENTRIES || entries.values.sumOf { it.pages.size } > MAX_PAGES ||
+            entries.values.sumOf { entry -> entry.pages.values.sumOf { it.weight } } > MAX_WEIGHT ||
+            active.pages.size > MAX_ACTIVE_PAGES) {
+            val inactive = entries.values.filter { it !== active && it.key != selected.value }.minByOrNull { it.used }
+            if (active.pages.size <= MAX_ACTIVE_PAGES && inactive != null) {
+                entries.remove(inactive.key)
+                inactive.loadJob?.cancel()
+                inactive.mergeJob?.cancel()
+            } else {
+                // Retain at least one complete provider page. Transport bounds each response.
+                if (active.pages.size <= 1) break
+                active.pages.remove(active.pages.keys.first())
+                active.dataRevision++
             }
-            entries[selected.value]?.let { if (it.snapshot.refreshedAt == 0L) load(it) }
-            evict()
         }
     }
-    private fun evict() {
-        while (entries.size > 24) {
-            val candidate = entries.values.filter { it.key != selected.value && (it.key.filterId != null || it.key.query.isNotEmpty()) && it.loadJob?.isActive != true }
-                .minByOrNull { it.used } ?: break
-            entries.remove(candidate.key); candidate.mergeJob?.cancel()
-        }
-    }
+
     override fun close() { scope.cancel() }
-    private companion object { const val BATCH_SIZE = 8; const val FRESH_FOR = 600_000L }
+    private companion object {
+        const val BATCH_SIZE = 8
+        const val FRESH_FOR = 600_000L
+        const val MAX_ENTRIES = 12
+        const val MAX_PAGES = 96
+        const val MAX_ACTIVE_PAGES = 48
+        const val MAX_WEIGHT = 16L * 1024 * 1024
+    }
 }

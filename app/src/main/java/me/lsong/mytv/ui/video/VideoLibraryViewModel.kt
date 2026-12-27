@@ -44,7 +44,6 @@ class VideoLibraryViewModel(
     private val detailPermits = Semaphore(3)
 
     init {
-        catalog.start()
         viewModelScope.launch {
             catalog.state.collect(::applySnapshot)
         }

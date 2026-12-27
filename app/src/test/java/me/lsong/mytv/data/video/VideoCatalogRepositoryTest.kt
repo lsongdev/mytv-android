@@ -31,11 +31,17 @@ class VideoCatalogRepositoryTest {
             return delegate.resolveAll(namespace,requests)
         }
     }
-    private class Client(val gate: CompletableDeferred<Unit>? = null,val cachedMovieGate: CompletableDeferred<Unit>? = null) : VideoCatalogProvider {
+    private class Client(
+        val gate: CompletableDeferred<Unit>? = null,
+        val cachedMovieGate: CompletableDeferred<Unit>? = null,
+        val pages: Int = 2,
+    ) : VideoCatalogProvider {
         val reads = AtomicInteger()
         val delayedReads = AtomicInteger()
         val requests = CopyOnWriteArrayList<Pair<String,VideoCatalogQuery>>()
+        val cancelled = AtomicInteger()
         @Volatile var version = 0
+        @Volatile var networkGate: CompletableDeferred<Unit>? = null
         override suspend fun cachedCategories(source: ProviderConfig) = listOf(
             ProviderVideoCategory(ProviderRecordRef(source.id,if (source.id == "a") "10" else "90"),"电影"),
             ProviderVideoCategory(ProviderRecordRef(source.id,if (source.id == "a") "20" else "100"),"连续剧"),
@@ -44,7 +50,7 @@ class VideoCatalogRepositoryTest {
         private fun result(source: ProviderConfig,query: VideoCatalogQuery,edition: Int): VideoPage {
             val title = when (query.categoryId) { "10","90" -> "电影"; "20","100" -> "剧集"; else -> "最近" }
             return VideoPage(listOf(ProviderVideoRecord(ProviderRecordRef(source.id,"${query.categoryId}:${query.page}"),
-                source.name,"$title-v$edition-${query.page}","2024",VideoKind.MOVIE)),query.page,2)
+                source.name,"${query.keyword}$title-v$edition-${query.page}","2024",VideoKind.MOVIE)),query.page,pages)
         }
         override suspend fun cachedPage(source: ProviderConfig,query: VideoCatalogQuery): VideoPage {
             reads.incrementAndGet()
@@ -53,31 +59,45 @@ class VideoCatalogRepositoryTest {
         }
         override suspend fun page(source: ProviderConfig,query: VideoCatalogQuery,force: Boolean): VideoPage {
             requests += source.id to query
-            gate?.await(); delay(10)
+            try { (networkGate ?: gate)?.await(); delay(10) }
+            catch (error: CancellationException) { cancelled.incrementAndGet(); throw error }
             return result(source,query,version)
         }
         override suspend fun details(source: ProviderConfig,remoteId: String): ProviderVideoRecord = error("unused")
     }
-    private suspend fun ready(repo: VideoCatalogRepository) = withTimeout(5000) {
-        while (listOf(VideoBrowseKey(),movie,series).any { key -> repo.snapshot(key)?.let { it.refreshedAt > 0 && !it.loading } != true }) delay(10)
+    private suspend fun ready(repo: VideoCatalogRepository, key: VideoBrowseKey = VideoBrowseKey()) = withTimeout(5000) {
+        repo.state.first { it.key == key && it.refreshedAt > 0 && !it.loading }
     }
 
-    @Test fun restoresAllPrimaryCataloguesBeforeOpeningAnyMenu() = runBlocking {
+    private suspend fun visit(repo: VideoCatalogRepository, key: VideoBrowseKey) {
+        repo.selectCategory(key.categoryId)
+        ready(repo,key)
+    }
+
+    @Test fun onlyRestoresLatestUntilAnotherCatalogueIsVisited() = runBlocking {
         val gate = CompletableDeferred<Unit>(); val ids = Identities(); val client = Client(gate)
         val repo = VideoCatalogRepository(Configuration(),client,ids)
         try {
-            repo.start()
-            withTimeout(5000) { while (listOf(VideoBrowseKey(),movie,series).any { repo.snapshot(it)?.works.isNullOrEmpty() }) delay(10) }
+            assertEquals(0,client.reads.get())
+            repo.menuOpened()
+            withTimeout(5000) { repo.state.first { it.works.isNotEmpty() } }
             assertEquals(VideoBrowseKey(),repo.state.value.key)
+            assertNull(repo.snapshot(movie)); assertNull(repo.snapshot(series))
+            assertEquals(2,client.reads.get())
             assertTrue(ids.threads.all { it.contains("DefaultDispatcher") })
-            assertTrue(client.requests.none { it.first == "disabled" })
+            assertTrue(client.requests.all { it.first != "disabled" && it.second.categoryId == null })
+            gate.complete(Unit)
+            ready(repo)
+            visit(repo,movie)
+            assertNotNull(repo.snapshot(movie))
+            assertNull(repo.snapshot(series))
         } finally { gate.complete(Unit); repo.close() }
     }
 
     @Test fun repeatedSwitchesReuseExactPreparedResultsWithoutReadsRequestsOrMerges() = runBlocking {
         val client = Client(); val ids = Identities(); val repo = VideoCatalogRepository(Configuration(),client,ids)
         try {
-            repo.start(); ready(repo)
+            repo.start(); ready(repo); visit(repo,movie); visit(repo,series)
             val movies = repo.snapshot(movie)!!.works; val shows = repo.snapshot(series)!!.works
             val merges = ids.calls.get(); val reads = client.reads.get(); val requests = client.requests.size
             repeat(30) {
@@ -89,13 +109,12 @@ class VideoCatalogRepositoryTest {
         } finally { repo.close() }
     }
 
-    @Test fun switchingAwayPreservesLoadedPagesAndInFlightWork() = runBlocking {
+    @Test fun switchingAwayPreservesLoadedPages() = runBlocking {
         val client = Client(); val repo = VideoCatalogRepository(Configuration(),client,Identities())
         try {
-            repo.start(); ready(repo); repo.selectCategory(movie.categoryId); repo.loadMore()
-            repo.selectCategory(series.categoryId)
-            withTimeout(5000) { while (repo.snapshot(movie)?.let { !it.loading && it.works.size == 2 } != true) delay(10) }
-            val expanded = repo.snapshot(movie)!!.works
+            repo.start(); ready(repo); visit(repo,movie); repo.loadMore()
+            val expanded = withTimeout(5000) { repo.state.first { !it.loading && it.works.size == 2 } }.works
+            visit(repo,series)
             val requests = client.requests.size
             repo.selectCategory(movie.categoryId)
             assertSame(expanded,repo.state.value.works)
@@ -107,7 +126,7 @@ class VideoCatalogRepositoryTest {
     @Test fun unchangedRefreshReusesAggregateAndChangedPagesMergeAsOneBatch() = runBlocking {
         val client = Client(); val ids = Identities(); val repo = VideoCatalogRepository(Configuration(),client,ids)
         try {
-            repo.start(); ready(repo); repo.selectCategory(movie.categoryId)
+            repo.start(); ready(repo); visit(repo,movie)
             val works = repo.state.value.works; val merges = ids.calls.get()
             val before = client.requests.size
             repo.refresh()
@@ -124,7 +143,7 @@ class VideoCatalogRepositoryTest {
     @Test fun disablingProviderInvalidatesItsPreparedResults() = runBlocking {
         val config = Configuration(); val repo = VideoCatalogRepository(config,Client(),Identities())
         try {
-            repo.start(); ready(repo); repo.selectCategory(movie.categoryId)
+            repo.start(); ready(repo); visit(repo,movie)
             config.delete("a")
             withTimeout(5000) { repo.state.first { it.key == movie && !it.loading && it.works.isNotEmpty() && it.works.all { work -> work.variants.all { variant -> variant.ref.providerId == "b" } } } }
             assertTrue(repo.snapshot(movie)!!.providers.all { it.source.id == "b" })
@@ -133,7 +152,7 @@ class VideoCatalogRepositoryTest {
     @Test fun disabledSourceInvalidatesItsPreparedResults() = runBlocking {
         val config = Configuration(); val repo = VideoCatalogRepository(config,Client(),Identities())
         try {
-            repo.start(); ready(repo); repo.selectCategory(movie.categoryId)
+            repo.start(); ready(repo); visit(repo,movie)
             assertEquals(2,repo.state.value.works.single().providerCount)
             config.delete("a")
             withTimeout(5000) { repo.state.first { snapshot -> snapshot.key == movie && !snapshot.loading &&
@@ -147,9 +166,9 @@ class VideoCatalogRepositoryTest {
         val gate = CompletableDeferred<Unit>(); val client = Client(cachedMovieGate = gate).apply { version = 1 }
         val repo = VideoCatalogRepository(Configuration(),client,Identities())
         try {
-            repo.start()
+            repo.start(); ready(repo); repo.selectCategory(movie.categoryId)
             withTimeout(5000) { while (client.delayedReads.get() < 2) delay(10) }
-            repo.selectCategory(movie.categoryId)
+            repo.refresh()
             val fresh = withTimeout(5000) { repo.state.first { it.key == movie && !it.loading && it.works.isNotEmpty() && it.works.all { work -> "v1" in work.title } } }.works
             gate.complete(Unit)
             delay(200)
@@ -161,7 +180,7 @@ class VideoCatalogRepositoryTest {
     @Test fun restoringPlaybackBrowseContextUsesCachedResultsAndFallsBackWhenCategoryIsGone() = runBlocking {
         val client = Client(); val ids = Identities(); val repo = VideoCatalogRepository(Configuration(),client,ids)
         try {
-            repo.start(); ready(repo)
+            repo.start(); ready(repo); visit(repo,movie); visit(repo,series)
             val movies = repo.snapshot(movie)!!.works
             repo.selectCategory(series.categoryId)
             val requests = client.requests.size; val merges = ids.calls.get()
@@ -172,6 +191,62 @@ class VideoCatalogRepositoryTest {
             assertEquals(VideoBrowseKey(),repo.state.value.key)
             delay(100)
             assertEquals(requests,client.requests.size); assertEquals(merges,ids.calls.get())
+        } finally { repo.close() }
+    }
+
+    @Test fun rapidFocusChangesOnlyLoadTheSettledCategory() = runBlocking {
+        val client = Client()
+        val repo = VideoCatalogRepository(Configuration(),client,Identities())
+        try {
+            repo.start(); ready(repo)
+            repeat(20) {
+                repo.selectCategory(movie.categoryId)
+                repo.selectCategory(series.categoryId)
+            }
+            ready(repo,series)
+            assertNull(repo.snapshot(movie))
+            assertTrue(client.requests.none { it.second.categoryId in setOf("10","90") })
+        } finally { repo.close() }
+    }
+
+    @Test fun switchingCancelsObsoleteRequestsAndReentryCanComplete() = runBlocking {
+        val client = Client()
+        val repo = VideoCatalogRepository(Configuration(),client,Identities())
+        try {
+            repo.start(); ready(repo)
+            val gate = CompletableDeferred<Unit>()
+            client.networkGate = gate
+            repo.selectCategory(movie.categoryId)
+            withTimeout(5000) { repo.state.first { it.key == movie && it.providers.any { cursor -> cursor.loading } } }
+            visit(repo,VideoBrowseKey())
+            withTimeout(5000) { while (client.cancelled.get() == 0) delay(10) }
+            assertFalse(repo.snapshot(movie)!!.providers.any { it.loading })
+            gate.complete(Unit)
+            visit(repo,movie)
+            assertTrue(repo.state.value.providers.all { it.page == 1 && it.error == null })
+        } finally { repo.close() }
+    }
+
+    @Test fun paginationRetainsAWindowAndLruReentryKeepsStableIds() = runBlocking {
+        val client = Client(pages = 32)
+        val repo = VideoCatalogRepository(Configuration(),client,Identities())
+        try {
+            repo.start(); val first = ready(repo).works.single().id
+            for (page in 2..32) {
+                repo.loadMore()
+                val snapshot = withTimeout(5000) { repo.state.first { !it.loading && it.providers.all { cursor -> cursor.page == page } } }
+                assertTrue(snapshot.works.size <= 24)
+                assertTrue(snapshot.works.any { it.title.endsWith("-$page") })
+            }
+            assertTrue(repo.state.value.providers.all { it.page == it.pages })
+            repeat(12) { index ->
+                val key = VideoBrowseKey(query = "search$index")
+                repo.search(key.query); ready(repo,key)
+            }
+            assertNull(repo.snapshot(VideoBrowseKey()))
+            visit(repo,VideoBrowseKey())
+            assertEquals(first,repo.state.value.works.single().id)
+            assertTrue(repo.state.value.providers.all { it.page == 1 })
         } finally { repo.close() }
     }
 

@@ -65,7 +65,6 @@ object AppContainer {
         liveCatalog.start(providerConfigs.providers)
         installedApps.start()
         appsObserver.start()
-        videoCatalog.start()
         scope.launch { epg.observe(liveCatalog.state.map { it.providers }) }
     }
     val videoViewModelFactory = viewModelFactory {

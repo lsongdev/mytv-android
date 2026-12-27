@@ -127,6 +127,9 @@ fun ContentDrawer(
     val vodState by (videoLibrary?.state ?: remember { kotlinx.coroutines.flow.MutableStateFlow(VideoCatalogState()) }).collectAsState()
     val vodCategories by (videoLibrary?.categories ?: remember { kotlinx.coroutines.flow.MutableStateFlow(VideoCategoriesState()) }).collectAsState()
     val vodSources by (videoLibrary?.configured ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
+    LaunchedEffect(state.section, videoLibrary) {
+        if (state.section == Section.VIDEOS) videoLibrary?.menuOpened()
+    }
     LaunchedEffect(vodCategories, vodState.categoryId) {
         if (!vodCategories.loading && state.videoNavigation.startsWith("category:") &&
             vodCategories.groups.none { it.id == state.videoNavigation }) {
