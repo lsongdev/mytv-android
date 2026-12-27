@@ -26,4 +26,22 @@ class CatalogIdentityTest {
         val ids = store.resolveAll("video", listOf(request("a", "edition-a"), request("b", "edition-b")))
         assertEquals(2, ids.toSet().size)
     }
+    @Test fun onlyNewBindingsArePersistedAndOlderAliasesStillRestore() {
+        val original = request("a","original")
+        val store = InMemoryCatalogIdentityStore()
+        val id = store.resolveAll("video",listOf(original)).single()
+        var writes = 0
+        store.persistChanges { writes++ }
+        repeat(100) {
+            assertEquals(id,store.resolveAll("video",listOf(original)).single())
+            store.persistChanges { writes++ }
+        }
+        assertEquals(1,writes)
+        assertEquals(id,store.resolveAll("video",listOf(request("a","updated"))).single())
+        store.persistChanges { writes++ }
+        assertEquals(2,writes)
+        val restored = InMemoryCatalogIdentityStore(store.snapshot())
+        assertEquals(id,restored.resolveAll("video",listOf(original)).single())
+    }
+
 }

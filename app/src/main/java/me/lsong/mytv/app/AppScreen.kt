@@ -163,18 +163,19 @@ fun AppContent(
     val saveSession by rememberUpdatedState(newValue = {
         if (!restoringPlayback) playback.snapshot(if (danmakuPanel) !resumeAfterDanmaku else null)?.let { AppContainer.playbackSessions.save(it) }
     })
-    LaunchedEffect(restoringPlayback) {
-        if (!restoringPlayback) while (true) { saveSession(); delay(5_000) }
+    val trackProgress = !restoringPlayback && videoPlayerState.isForeground && !videoPlayerState.isPaused && playback.videoSelection != null
+    LaunchedEffect(trackProgress) {
+        if (trackProgress) while (true) { delay(5_000); saveSession() }
     }
-    LaunchedEffect(restoringPlayback,playback) {
-        if (!restoringPlayback) snapshotFlow { Triple(playback.videoSelection?.let { "${it.details.work.id}|${it.partId}|${it.resourceId}" }
+    LaunchedEffect(restoringPlayback,playback,videoPlayerState.isForeground) {
+        if (!restoringPlayback && videoPlayerState.isForeground) snapshotFlow { Triple(playback.videoSelection?.let { "${it.details.work.id}|${it.partId}|${it.resourceId}" }
             ?: "${playback.currentChannel.id}|${playback.currentResourceIndex}",videoPlayerState.isPaused,playback.videoSpeed) }
             .collectLatest { saveSession() }
     }
     val playbackLifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(playbackLifecycle) {
         val observer = LifecycleEventObserver { _,event ->
-            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) saveSession()
+            if (event == Lifecycle.Event.ON_STOP) saveSession()
             if (event == Lifecycle.Event.ON_RESUME) installedApps.menuOpened()
         }
         playbackLifecycle.addObserver(observer)
@@ -235,6 +236,10 @@ fun AppContent(
         playback.videoSpeed,
         onToggle = { if (playback.videoSelection != null) playback.toggleVideoPause() else if (videoPlayerState.isPaused) videoPlayerState.play() else videoPlayerState.pause() },
         onSpeed = playback::cycleVideoSpeed, onMenu = showMenu, onClose = { controlsVisible = false }, onBack = { controlsVisible = false },
+        onSeek = { target ->
+            videoPlayerState.seekTo(target)
+            if (!restoringPlayback) playback.snapshot()?.copy(positionMs = target)?.let { AppContainer.playbackSessions.save(it) }
+        },
         resourceLabel = playback.currentChannel.takeIf { playback.videoSelection == null && it.resources.map { it.uri }.size > 1 }?.let {
             "${it.resources.getOrNull(playback.currentResourceIndex)?.providerName.orEmpty()} · ${playback.currentResourceIndex + 1}/${it.resources.map { it.uri }.size}"
         },

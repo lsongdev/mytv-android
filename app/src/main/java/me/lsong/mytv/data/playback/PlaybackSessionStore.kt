@@ -48,34 +48,95 @@ data class PlaybackSession(
     }
 }
 
-/** Application-scoped writes survive a composition/activity disposal; no catalog dumps in prefs. */
+@Serializable
+private data class PlaybackProgress(val positionMs: Long, val durationMs: Long, val paused: Boolean, val speed: Float) {
+    constructor(session: PlaybackSession) : this(session.positionMs,session.durationMs,session.paused,session.speed)
+    fun applyTo(session: PlaybackSession) = session.copy(positionMs = positionMs,durationMs = durationMs,paused = paused,speed = speed)
+}
+
+/** Application-scoped writes survive a composition/activity disposal. */
 class PlaybackSessionStore(private val preferences: SharedPreferences) {
     private val json = Json { ignoreUnknownKeys = true }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutex = Mutex()
-    private val sequence = java.util.concurrent.atomic.AtomicLong()
+    private val completed = CompletableDeferred(Unit)
+    private var sequence = 0L
     private var writtenSequence = 0L
+    private var savedContent: Content? = null
+    private var savedSession: PlaybackSession? = null
+    private var submitted: Submission? = null
     @Volatile private var latest: PlaybackSession? = null
+
+    private class Content(session: PlaybackSession) {
+        private val live = session.live
+        private val video = session.video?.let { java.lang.ref.WeakReference(it) }
+        private val resourceId = session.resourceId
+
+        fun matches(session: PlaybackSession) = live == session.live && resourceId == session.resourceId &&
+            (if (video == null) session.video == null else session.video != null && video.get() === session.video)
+    }
+
+    private data class Submission(val content: Content, val progress: PlaybackProgress, val job: Job)
+
     suspend fun load(): PlaybackSession? = withContext(Dispatchers.IO) {
         latest?.takeIf { it.isValid() }?.let { return@withContext it }
-        runCatching { preferences.getString(KEY,null)?.takeIf { it.length <= 512_000 }?.let { json.decodeFromString<PlaybackSession>(it).takeIf(PlaybackSession::isValid) } }.getOrNull()
+        runCatching {
+            val values = preferences.all
+            val base = (values[KEY] as? String)?.takeIf { it.length <= 512_000 }
+                ?.let { json.decodeFromString<PlaybackSession>(it).takeIf(PlaybackSession::isValid) }
+                ?: return@runCatching null
+            val progress = (values[PROGRESS_KEY] as? String)?.takeIf { it.length <= 256 }
+                ?.let { runCatching { json.decodeFromString<PlaybackProgress>(it) }.getOrNull() }
+            progress?.applyTo(base) ?: base
+        }.getOrNull()
     }
-    fun save(session: PlaybackSession): Job {
-        if (!session.isValid()) return scope.launch { }
+
+    @Synchronized fun save(session: PlaybackSession): Job {
+        if (!session.isValid()) return completed
+        val content = submitted?.content?.takeIf { it.matches(session) } ?: Content(session)
+        val progress = PlaybackProgress(session)
+        submitted?.takeIf { it.content === content && it.progress == progress }?.let { return it.job }
         latest = session
-        val revision = sequence.incrementAndGet()
-        return scope.launch { mutex.withLock {
-        if (revision < writtenSequence) return@withLock
-        val compact = session.copy(video = session.video?.let { selected -> selected.copy(details = VideoDetails(
-            selected.details.work.copy(variants = selected.details.work.variants.take(8).map { it.copy(lines = emptyList(),summary = it.summary.take(4000)) }),
-            listOf(selected.part.copy(resources = (listOf(selected.resource) + selected.part.resources).distinctBy { it.id }.take(64))),
-        )) })
-        if (revision == sequence.get()) latest = compact
-        val text = json.encodeToString(compact)
-        if (text.toByteArray(Charsets.UTF_8).size <= 512_000) {
-            preferences.edit().putString(KEY,text).commit(); writtenSequence = revision
-        }
-    } }
+        val revision = ++sequence
+        val job = scope.launch(start = CoroutineStart.LAZY) { mutex.withLock {
+            if (revision <= writtenSequence) return@withLock
+            val base = savedSession?.takeIf { savedContent?.matches(session) == true }
+            val compact = if (base == null) compact(session) else progress.applyTo(base)
+            val saved = if (base == null) {
+                val text = json.encodeToString(compact)
+                text.toByteArray(Charsets.UTF_8).size <= 512_000 &&
+                    preferences.edit().putString(KEY,text).remove(PROGRESS_KEY).commit()
+            } else {
+                preferences.edit().putString(PROGRESS_KEY,json.encodeToString(progress)).commit()
+            }
+            if (saved) {
+                savedContent = content
+                savedSession = compact
+                writtenSequence = revision
+            }
+            synchronized(this@PlaybackSessionStore) {
+                if (revision == sequence) {
+                    latest = compact
+                    if (!saved) submitted = null
+                }
+            }
+        } }
+        submitted = Submission(content,progress,job)
+        job.start()
+        return job
     }
-    companion object { private const val KEY = "PLAYBACK_SESSION_V1" }
+
+    private fun compact(session: PlaybackSession) = session.copy(video = session.video?.let { selected ->
+        selected.copy(details = VideoDetails(
+            selected.details.work.copy(variants = selected.details.work.variants.take(8).map {
+                it.copy(lines = emptyList(),summary = it.summary.take(4000))
+            }),
+            listOf(selected.part.copy(resources = (listOf(selected.resource) + selected.part.resources).distinctBy { it.id }.take(64))),
+        ))
+    })
+
+    companion object {
+        private const val KEY = "PLAYBACK_SESSION_V1"
+        private const val PROGRESS_KEY = "PLAYBACK_PROGRESS_V1"
+    }
 }

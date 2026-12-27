@@ -44,6 +44,7 @@ fun PlayerControls(
     aspectRatioLabel: String, onAspectRatio: () -> Unit,
     danmakuLabel: String? = null, onDanmakuToggle: () -> Unit = {}, onDanmakuSettings: () -> Unit = {},
     liveProgramme: String? = null, restoreFocus: Int = 0, resourceLabel: String? = null, onResource: () -> Unit = {}, onBack: () -> Unit = onClose,
+    onSeek: (Long) -> Unit = player::seekTo,
 ) {
     var position by remember { mutableLongStateOf(player.positionMs) }
     var duration by remember { mutableLongStateOf(player.durationMs) }
@@ -59,8 +60,8 @@ fun PlayerControls(
     val hasAction = !live || resourceLabel != null
     BackHandler(onBack = onBack)
     LaunchedEffect(restoreFocus) { withFrameNanos { }; scrub.requestFocus() }
-    LaunchedEffect(Unit) {
-        while (true) { position = player.positionMs; duration = player.durationMs; nowMs = System.currentTimeMillis(); delay(250) }
+    LaunchedEffect(player.isForeground) {
+        if (player.isForeground) while (true) { position = player.positionMs; duration = player.durationMs; nowMs = System.currentTimeMillis(); delay(250) }
     }
     LaunchedEffect(activity, player.isPaused, actionFocused) {
         if (!player.isPaused && !actionFocused) { delay(6_000); onClose() }
@@ -111,7 +112,7 @@ fun PlayerControls(
                 onSeek = {
                     if (!live && duration > 0) {
                         val target = it.coerceIn(0, duration)
-                        player.seekTo(target)
+                        onSeek(target)
                         position = target
                     }
                 },

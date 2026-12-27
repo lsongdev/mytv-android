@@ -146,4 +146,27 @@ class PlaybackSessionTest {
         assertFalse(missingPart.isValid())
         assertNull(missingPart.available(listOf(provider("a"))))
     }
+    @Test fun progressWritesKeepTheCompactSessionAndResetOnEpisodeChange() = fixture { store,prefs ->
+        val initial = PlaybackSession(video = selection,positionMs = 10_000)
+        store.save(initial).join()
+        val base = prefs.getString("PLAYBACK_SESSION_V1",null)
+        val progress = initial.copy(positionMs = 30_000,paused = true,speed = 1.25f)
+        val saved = store.save(progress)
+        assertSame(saved,store.save(progress))
+        saved.join()
+        assertEquals(base,prefs.getString("PLAYBACK_SESSION_V1",null))
+        assertNotNull(prefs.getString("PLAYBACK_PROGRESS_V1",null))
+        val restored = PlaybackSessionStore(prefs).load()!!
+        assertEquals(30_000L,restored.positionMs)
+        assertTrue(restored.paused)
+        assertEquals(1.25f,restored.speed)
+
+        store.save(PlaybackSession(video = selection.copy(partId = "s1e4"))).join()
+        assertNull(prefs.getString("PLAYBACK_PROGRESS_V1",null))
+        val next = PlaybackSessionStore(prefs).load()!!
+        assertEquals("s1e4",next.video!!.partId)
+        assertEquals(0L,next.positionMs)
+        assertFalse(next.paused)
+    }
+
 }
