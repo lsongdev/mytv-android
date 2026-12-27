@@ -8,6 +8,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import me.lsong.media.epg.EpgClient
 import me.lsong.media.epg.EpgDocument
+import me.lsong.media.epg.EpgWindow
 import me.lsong.media.http.MediaEndpoint
 import me.lsong.mytv.app.AppConstants
 import me.lsong.mytv.data.preferences.LiveOptions
@@ -66,14 +67,11 @@ class EpgRepository(val preferences: LivePreferences, val storage: ProviderStora
                             val old = prepared[feed.url]
                             if (old != null && old.first === document) old.second
                             else {
+                                val owners = if (feed.owners.isEmpty()) setOf(null) else feed.owners
                                 val rows = document.channels.flatMap { channel ->
-                                    (if (feed.owners.isEmpty()) listOf(null) else feed.owners.toList()).map { owner ->
-                                        EpgChannel(channel.id,owner,channel.title,
-                                            channel.programmes.map { EpgProgramme(it.channelId,it.startsAt,it.endsAt,it.title) },
-                                            channel.names,channel.icon?.let {
-                                                me.lsong.mytv.data.providers.m3u.resolvePlaylistUrl(feed.url,it)
-                                            })
-                                    }
+                                    val programmes = channel.programmes.map { EpgProgramme(it.channelId,it.startsAt,it.endsAt,it.title) }
+                                    val icon = channel.icon?.let { me.lsong.mytv.data.providers.m3u.resolvePlaylistUrl(feed.url,it) }
+                                    owners.map { owner -> EpgChannel(channel.id,owner,channel.title,programmes,channel.names,icon) }
                                 }
                                 prepared[feed.url] = document to rows
                                 rows
@@ -89,9 +87,8 @@ class EpgRepository(val preferences: LivePreferences, val storage: ProviderStora
                     val permits = Semaphore(2)
                     suspend fun fetch(targets: List<EpgFeed>) = coroutineScope { targets.map { feed -> launch { permits.withPermit {
                         val document = try { storage.get(feed.provider,"epg",EpgDocument.serializer(),freshFor = options.refreshHours * 3600_000L,force = force,maxBytes = 32_000_000) {
-                            val document = client.fetch(MediaEndpoint(feed.url))
                             val now = System.currentTimeMillis()
-                            document.copy(channels = document.channels.map { channel -> channel.copy(programmes = channel.programmes.filter { it.endsAt > now - 86400_000 && it.startsAt < now + 3 * 86400_000L }) })
+                            client.fetch(MediaEndpoint(feed.url),EpgWindow(now - 86_400_000L,now + 3 * 86_400_000L))
                         } } catch (cancelled: CancellationException) { throw cancelled }
                         catch (_: Exception) { null }
                         if (document != null) {

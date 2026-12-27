@@ -27,7 +27,7 @@ val details = MacCmsClient().details(endpoint, remoteId = "123")
 M3U preserves playlist attributes. Application adapters interpret channel identities,
 EPG bindings and stream header attributes. AppleCMS field names, API parameters and
 play-list delimiters stay in `vod/maccms`, outside the shared HTTP and M3U packages.
-XMLTV timestamps are epoch milliseconds. AppleCMS marks web-player links as not directly
+XMLTV timestamps are epoch milliseconds. `EpgClient.fetch` streams plain or gzip XMLTV with limits on wire and decoded bytes. Pass an `EpgWindow` to keep only overlapping programmes. The XML parser rejects DTDs and external entities. AppleCMS marks web-player links as not directly
 playable; the application decides whether to offer those parts.
 
 Run `bash ./gradlew :media:test` without an Android device.

@@ -81,4 +81,13 @@ class ProviderStorageTest {
         delay(50); request.cancelAndJoin()
         assertNull(store.state(provider))
     }
+    @Test fun oversizedStreamedWriteLeavesCompletePreviousJson() = fixture { store, _, _ ->
+        store.get(provider,"page",String.serializer()) { "原有数据" }
+        assertEquals("新".repeat(1000),store.get(provider,"page",String.serializer(),force = true,maxBytes = 128) {
+            "新".repeat(1000)
+        })
+        assertEquals("原有数据",store.cached(provider,"page",String.serializer())?.value)
+        assertTrue(store.cacheSize() < 128)
+    }
+
 }

@@ -3,6 +3,7 @@ package me.lsong.mytv.data.providers.cache
 import android.content.SharedPreferences
 import java.io.File
 import java.io.IOException
+import java.io.OutputStream
 import java.security.MessageDigest
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -10,6 +11,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.*
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromStream
+import kotlinx.serialization.json.encodeToStream
 import me.lsong.mytv.domain.provider.ProviderConfig
 
 @Serializable
@@ -27,6 +30,7 @@ data class ProviderHealth(
 class ProviderBackoffException(val retryAt: Long) : IOException("源暂时不可用，已安排稍后重试")
 
 /** Metadata only: immutable cache keys include endpoint and query; playback bytes never enter this store. */
+@OptIn(ExperimentalSerializationApi::class)
 class ProviderStorage(private val directory: File, private val preferences: SharedPreferences, private val now: () -> Long = System::currentTimeMillis) {
     private val json = Json { ignoreUnknownKeys = true }
     private val mutex = Mutex()
@@ -61,9 +65,14 @@ class ProviderStorage(private val directory: File, private val preferences: Shar
     fun state(provider: ProviderConfig): ProviderHealth? = health.value[provider.id]?.takeIf { it.endpoint == hash(provider.url) }
     suspend fun <T> cached(provider: ProviderConfig, key: String, serializer: KSerializer<T>, maxAge: Long = 7 * 86400_000L, maxBytes: Long = 8_000_000): ProviderCacheEntry<T>? = withContext(Dispatchers.IO) {
         val file = file(provider,key)
-        if (!file.exists() || file.length() > maxBytes) return@withContext null
-        runCatching { json.decodeFromString(ProviderCacheEntry.serializer(serializer),file.readText()) }
-            .getOrNull()?.takeIf { now() - it.savedAt <= maxAge }
+        try {
+            file.inputStream().use { stream ->
+                if (stream.channel.size() > maxBytes) return@withContext null
+                json.decodeFromStream(ProviderCacheEntry.serializer(serializer),stream)
+                    .takeIf { now() - it.savedAt <= maxAge }
+            }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { null }
     }
     suspend fun <T> get(provider: ProviderConfig, key: String, serializer: KSerializer<T>, freshFor: Long = 600_000, force: Boolean = false, maxBytes: Long = 8_000_000, fetch: suspend () -> T): T {
         initialize()
@@ -77,26 +86,51 @@ class ProviderStorage(private val directory: File, private val preferences: Shar
             withContext(Dispatchers.IO) { try { mutex.withLock {
                 if (requestGeneration != generation) return@withLock
                 directory.mkdirs()
-                val text = json.encodeToString(ProviderCacheEntry.serializer(serializer),ProviderCacheEntry(now(),result))
-                val bytesToWrite = text.toByteArray(Charsets.UTF_8)
-                if (bytesToWrite.size <= maxBytes) {
-                    val target = file(provider,key); val temp = File(directory,target.name + ".tmp")
-                    temp.writeBytes(bytesToWrite); temp.renameTo(target)
-                    val status = state(provider)
-                    if (status != null) {
-                        _health.value = health.value + (provider.id to status.copy(cachedAt = now()))
-                        preferences.edit().putString("PROVIDER_HEALTH_V1",json.encodeToString(health.value)).apply()
+                val target = file(provider,key)
+                val temp = File(directory,target.name + ".tmp")
+                try {
+                    val context = currentCoroutineContext()
+                    temp.outputStream().buffered().use { stream ->
+                        json.encodeToStream(ProviderCacheEntry.serializer(serializer),ProviderCacheEntry(now(),result),
+                            LimitedCacheOutput(stream,maxBytes) { context.ensureActive() })
                     }
-                    var bytes = 0L
-                    directory.listFiles()?.filter { it.extension == "json" }?.sortedByDescending(File::lastModified)?.forEachIndexed { i, f ->
-                        bytes += f.length(); if (i >= 128 || bytes > 48_000_000) f.delete()
-                    }
+                    context.ensureActive()
+                    if (!temp.renameTo(target)) return@withLock
+                } finally { temp.delete() }
+                val status = state(provider)
+                if (status != null) {
+                    _health.value = health.value + (provider.id to status.copy(cachedAt = now()))
+                    preferences.edit().putString("PROVIDER_HEALTH_V1",json.encodeToString(health.value)).apply()
+                }
+                var bytes = 0L
+                directory.listFiles()?.filter { it.extension == "json" }?.sortedByDescending(File::lastModified)?.forEachIndexed { i, f ->
+                    bytes += f.length(); if (i >= 128 || bytes > 48_000_000) f.delete()
                 }
             } } catch (_: IOException) { /* A cache write failure must not discard a fresh network result. */ } }
             result
         } catch (error: CancellationException) { throw error }
         catch (error: Exception) { old?.value ?: throw error }
     }
+    private class LimitedCacheOutput(
+        private val stream: OutputStream, private var remaining: Long, private val checkActive: () -> Unit,
+    ) : OutputStream() {
+        override fun write(value: Int) {
+            reserve(1)
+            stream.write(value)
+        }
+
+        override fun write(bytes: ByteArray, offset: Int, length: Int) {
+            reserve(length)
+            stream.write(bytes,offset,length)
+        }
+
+        private fun reserve(length: Int) {
+            checkActive()
+            remaining -= length
+            if (remaining < 0) throw IOException("Provider cache entry exceeds size limit")
+        }
+    }
+
     suspend fun <T> measure(provider: ProviderConfig, fetch: suspend () -> T): T {
         initialize()
         val start = System.nanoTime()
