@@ -44,7 +44,8 @@ class DanmakuEngine(private val measurer: TextMeasurer) {
     val active: List<ActiveDanmaku> get() = activeList
     /** 当前应绘制的集合：预览时为预览缓冲，否则为正常活跃集。 */
     val renderActive: List<ActiveDanmaku> get() = if (previewing) previewActive else activeList
-    val hasContent: Boolean get() = items.isNotEmpty() || renderActive.isNotEmpty()
+    val hasPreviewItems: Boolean get() = items.getOrNull(firstIndexAtOrAfter(previewBaseMs))
+        ?.let { it.timeMs < previewBaseMs + config.rollingDurationMs } == true
     val clock: Long get() = clockMs
     val isPreviewing: Boolean get() = previewing
 
@@ -263,6 +264,6 @@ class DanmakuEngine(private val measurer: TextMeasurer) {
         for (i in 0 until pool.size) { val d = pool[i]; if (!d.inUse) { d.inUse = true; return d } }
         return ActiveDanmaku().also { it.inUse = true; pool.add(it) }
     }
-    private fun recycle(d: ActiveDanmaku) { d.inUse = false }
-    private fun recycleAll(list: MutableList<ActiveDanmaku>) { for (i in 0 until list.size) list[i].inUse = false; list.clear() }
+    private fun recycle(d: ActiveDanmaku) { d.text = ""; d.inUse = false }
+    private fun recycleAll(list: MutableList<ActiveDanmaku>) { for (i in 0 until list.size) recycle(list[i]); list.clear() }
 }

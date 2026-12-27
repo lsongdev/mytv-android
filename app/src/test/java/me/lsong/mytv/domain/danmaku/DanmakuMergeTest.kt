@@ -34,4 +34,21 @@ class DanmakuMergeTest {
             listOf(comment(1000,"negative"),comment(10_000,"old"),comment(100_000,"near"),comment(900_000,"far")))),100_000)
         assertEquals(listOf("near"),merged.map { it.content })
     }
+    @Test fun denseWindowsShareOneBudgetAndKeepCommentsAcrossTheInterval() {
+        val dense = List(12_000) { comment(it * 24L,"comment") }.reversed()
+        val bounded = boundDanmakuWindow(dense,6)
+        assertEquals(36_000,6 * 3 * bounded.size)
+        assertEquals(0L,bounded.first().timeMs)
+        assertTrue(bounded.last().timeMs > 280_000)
+        assertSame(dense,boundDanmakuWindow(dense,1))
+    }
+
+    @Test fun longCommentsAlsoContributeToTheWindowBudget() {
+        val text = "弹".repeat(50_000)
+        val window = List(200) { comment(it * 1_000L,text) }
+        val bounded = boundDanmakuWindow(window,6)
+        assertTrue(bounded.isNotEmpty())
+        assertTrue(18 * bounded.sumOf { 96L + 2L * it.content.length } <= 12L * 1024 * 1024)
+    }
+
 }

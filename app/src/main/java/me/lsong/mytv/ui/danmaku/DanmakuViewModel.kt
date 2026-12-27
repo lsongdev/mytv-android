@@ -38,6 +38,7 @@ class DanmakuViewModel(private val repository: DanmakuRepository, private val st
     private val mutable = MutableStateFlow(DanmakuState(store.read()))
     val state = mutable.asStateFlow()
     private var selection: VideoPlaybackSelection? = null
+    private var foreground = true
     private var position = 0L
     private var lastMergePosition = 0L
     private var renderRevision = 0
@@ -59,6 +60,33 @@ class DanmakuViewModel(private val repository: DanmakuRepository, private val st
         if (selection?.details?.work?.id == value?.details?.work?.id && selection?.partId == value?.partId) { selection = value; return }
         selection = value; position = 0; restart()
     }
+    fun setForeground(active: Boolean, positionMs: Long) {
+        if (foreground == active) return
+        foreground = active
+        position = positionMs
+        if (active) {
+            if (state.value.preferences.enabled) {
+                state.value.sources.filter { it.episode == null && it.providerId in state.value.preferences.providers }
+                    .forEach { match(it.providerId) }
+                advance(position)
+            }
+        } else {
+            runtimes.keys.forEach(::discardWindows)
+            mergeJob?.cancel()
+            mutable.update { it.copy(comments = emptyList()) }
+        }
+    }
+
+    private fun discardWindows(id: String) {
+        val runtime = runtimes[id] ?: return
+        runtime.matchJob?.cancel()
+        runtime.fetchJob?.cancel()
+        runtime.matchJob = null
+        runtime.fetchJob = null
+        runtime.windows.clear()
+        change(id) { it.copy(matching = false,fetching = false,commentCount = 0) }
+    }
+
     fun update(value: DanmakuPreferences) {
         val previous = state.value.preferences
         store.save(value); mutable.update { it.copy(preferences = value) }
@@ -66,10 +94,12 @@ class DanmakuViewModel(private val repository: DanmakuRepository, private val st
             renderRevision++
             state.value.sources.forEach { source ->
                 if (!value.enabled || source.providerId !in value.providers) {
-                    runtimes[source.providerId]?.let { it.matchJob?.cancel(); it.fetchJob?.cancel() }
-                    change(source.providerId) { it.copy(matching = false,fetching = false) }
-                } else if (!previous.enabled || source.providerId !in previous.providers) {
-                    if (source.episode == null) match(source.providerId)
+                    discardWindows(source.providerId)
+                } else {
+                    val runtime = runtimes[source.providerId] ?: return@forEach
+                    runtime.windows.replaceAll { _, comments -> boundDanmakuWindow(comments,value.providers.size) }
+                    change(source.providerId) { it.copy(commentCount = runtime.windows.values.sumOf { batch -> batch.size }) }
+                    if ((!previous.enabled || source.providerId !in previous.providers) && source.episode == null) match(source.providerId)
                 }
             }
             rebuild(); advance(position)
@@ -99,7 +129,7 @@ class DanmakuViewModel(private val repository: DanmakuRepository, private val st
             DanmakuSourceState(id,name,video?.let { store.offset(it.details.work.id,it.partId,id) } ?: 0)
         }
         mutable.value = DanmakuState(state.value.preferences,sources,renderRevision = renderRevision)
-        if (video != null && state.value.preferences.enabled) sources.filter { it.providerId in state.value.preferences.providers }.forEach { match(it.providerId) }
+        if (foreground && video != null && state.value.preferences.enabled) sources.filter { it.providerId in state.value.preferences.providers }.forEach { match(it.providerId) }
     }
     private suspend fun optionsFor(video: VideoPlaybackSelection, candidates: List<DanmakuCandidate>): List<DanmakuMatchOption> = supervisorScope {
         candidates.take(3).map { candidate -> async {
@@ -115,6 +145,7 @@ class DanmakuViewModel(private val repository: DanmakuRepository, private val st
         } }.awaitAll().flatten().sortedWith(compareByDescending<DanmakuMatchOption> { it.suggested }.thenByDescending { it.candidate.score }.thenBy { it.episode.episodeIndex })
     }
     private fun match(id: String, refresh: Boolean = false) {
+        if (!foreground) return
         val video = selection ?: return
         val runtime = runtimes[id] ?: return
         runtime.matchJob?.cancel()
@@ -164,7 +195,7 @@ class DanmakuViewModel(private val repository: DanmakuRepository, private val st
     }
     fun advance(positionMs: Long) {
         position = positionMs
-        if (!state.value.preferences.enabled) return
+        if (!foreground || !state.value.preferences.enabled) return
         state.value.activeSources.forEach { source ->
             val runtime = runtimes[source.providerId] ?: return@forEach
             val episode = source.episode ?: return@forEach
@@ -184,7 +215,7 @@ class DanmakuViewModel(private val repository: DanmakuRepository, private val st
                     for (index in needed) {
                         try {
                             val comments = repository.window(source.providerId,episode.episodeId,index); ensureActive()
-                            runtime.windows[index] = comments
+                            runtime.windows[index] = boundDanmakuWindow(comments,state.value.preferences.providers.size)
                             change(source.providerId) { it.copy(commentCount = runtime.windows.values.sumOf { batch -> batch.size },message = if (comments.isEmpty()) "${episode.title} · 当前时段暂无弹幕" else "${episode.title} · 已加载弹幕") }
                             rebuild()
                         } catch (error: TimeoutCancellationException) { runtime.retryAt[index] = System.currentTimeMillis()+30_000; change(source.providerId) { it.copy(message = "请求超时，稍后重试") } }
@@ -198,6 +229,10 @@ class DanmakuViewModel(private val repository: DanmakuRepository, private val st
     }
     private fun rebuild() {
         mergeJob?.cancel()
+        if (!foreground || !state.value.preferences.enabled) {
+            mutable.update { it.copy(comments = emptyList(),renderRevision = renderRevision) }
+            return
+        }
         val snapshots = state.value.activeSources.map { source -> Triple(source.providerId,source.offsetMs,runtimes[source.providerId]?.windows?.values?.toList().orEmpty()) }
         val at = position
         lastMergePosition = at

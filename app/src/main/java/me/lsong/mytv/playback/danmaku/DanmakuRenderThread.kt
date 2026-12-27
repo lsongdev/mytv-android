@@ -11,8 +11,7 @@ import kotlin.math.abs
  * 专用渲染线程：自带 Looper + Choreographer 的 vsync 循环，从 Surface.lockHardwareCanvas()
  * 拿 GPU 加速 Canvas 绘制。所有引擎状态变更经本线程的 Handler 串行执行 → 无锁。
  *
- * 空闲门控：仅在动画态（播放 或 预览）持续投递帧；静止态绘制一帧冻结画面后停循环，
- * 由 setPlayback/requestRedraw 重新 kick。
+ * 在屏弹幕活动时持续刷新，空窗只随播放位置更新检查下一条。静止态按需重绘。
  */
 class DanmakuRenderThread(
     private val surface: Surface,
@@ -35,24 +34,27 @@ class DanmakuRenderThread(
     private var lastSyncNs = 0L
     private var looping = false
     private var wasPreview = false
+    private var hasPaintedText = false
 
     private val frameCallback = Choreographer.FrameCallback { onVsync(it) }
 
     override fun onLooperPrepared() {
-        val h = Handler(looper)
-        handler = h
-        h.post {
-            choreographer = Choreographer.getInstance()
-            kick()
-        }
+        choreographer = Choreographer.getInstance()
+        handler = Handler(looper)
+        kick()
     }
 
     fun post(r: () -> Unit) { handler?.post(r) }
 
     fun setPlayback(positionMs: Long, playing: Boolean, speed: Float, preview: Boolean, buffering: Boolean) = post {
-        if (!preview && (!looping || abs(positionMs - engineClockMs) > 1200)) {  // 用户拖拽/切集归零即时纠正（软跳转，不清屏）
-            engineClockMs = positionMs
-            engine.seekTo(positionMs)
+        if (!preview) {
+            if (positionMs < hostPositionMs || abs(positionMs - engineClockMs) > 1200) {
+                engineClockMs = positionMs
+                engine.seekTo(positionMs)
+            } else if (!looping && playing && !buffering) {
+                // Let the next frame emit items since the last sparse playback update.
+                engineClockMs = positionMs
+            }
         }
         hostPositionMs = positionMs
         isPlaying = playing
@@ -120,20 +122,22 @@ class DanmakuRenderThread(
         }
         // 否则：用户暂停且无预览 → 冻结，仅按需重绘当前帧。
 
-        drawFrame()
+        val hasText = engine.config.visible && engine.renderActive.isNotEmpty()
+        if (hasText || hasPaintedText) hasPaintedText = if (drawFrame()) hasText else hasPaintedText
 
-        if ((animating || previewMode) && engine.hasContent && engine.config.visible) choreographer?.postFrameCallback(frameCallback)
-        else looping = false                                    // 暂停：冻结画面已绘，停循环省 CPU
+        val keepAnimating = animating && hasText || previewMode && engine.config.visible && (hasText || engine.hasPreviewItems)
+        if (keepAnimating) choreographer?.postFrameCallback(frameCallback) else looping = false
     }
 
-    private fun drawFrame() {
-        if (!surface.isValid) return
-        val canvas = try { surface.lockHardwareCanvas() } catch (e: Exception) { null } ?: return
+    private fun drawFrame(): Boolean {
+        if (!surface.isValid) return false
+        val canvas = try { surface.lockHardwareCanvas() } catch (e: Exception) { null } ?: return false
         try {
             DanmakuRenderer.draw(canvas, paint, engine)
         } finally {
             try { surface.unlockCanvasAndPost(canvas) } catch (e: Exception) { /* surface 已失效 */ }
         }
+        return true
     }
 
     fun quitAndJoin() {

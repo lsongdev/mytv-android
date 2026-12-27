@@ -183,4 +183,27 @@ class MultiSourceDanmakuTest {
             assertTrue(model.state.value.sources.all { it.offsetMs == 1500L })
         }
     }
+    @Test fun backgroundAndDisableDiscardWindowsWhileTheEpisodeBindingSurvives() {
+        val provider = Provider("tencent")
+        fixture(listOf(provider)) { model, _, _ ->
+            compose.waitUntil(5000) { !model.state.value.loading && model.state.value.comments.isNotEmpty() }
+            compose.runOnIdle {
+                model.setForeground(false,0)
+                assertTrue(model.state.value.comments.isEmpty())
+                assertEquals("ep1",model.state.value.sources.single().episode?.episodeId)
+                assertEquals(0,model.state.value.sources.single().commentCount)
+                model.setForeground(true,0)
+            }
+            compose.waitUntil(5000) { !model.state.value.loading && model.state.value.comments.isNotEmpty() }
+            compose.runOnIdle {
+                model.toggle()
+                assertTrue(model.state.value.comments.isEmpty())
+                assertEquals(0,model.state.value.sources.single().commentCount)
+                model.toggle()
+            }
+            compose.waitUntil(5000) { model.state.value.comments.any { it.content == "only_tencent" } }
+            assertEquals(2,provider.requests.size)
+        }
+    }
+
 }

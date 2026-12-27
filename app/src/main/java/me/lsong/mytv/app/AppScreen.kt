@@ -175,11 +175,22 @@ fun AppContent(
     val playbackLifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(playbackLifecycle) {
         val observer = LifecycleEventObserver { _,event ->
-            if (event == Lifecycle.Event.ON_STOP) saveSession()
-            if (event == Lifecycle.Event.ON_RESUME) installedApps.menuOpened()
+            if (event == Lifecycle.Event.ON_STOP) {
+                saveSession()
+                danmaku.setForeground(false,videoPlayerState.positionMs)
+            }
+            if (event == Lifecycle.Event.ON_RESUME) {
+                danmaku.setForeground(true,videoPlayerState.positionMs)
+                installedApps.menuOpened()
+            }
         }
+        danmaku.setForeground(videoPlayerState.isForeground,videoPlayerState.positionMs)
         playbackLifecycle.addObserver(observer)
-        onDispose { saveSession(); playbackLifecycle.removeObserver(observer) }
+        onDispose {
+            saveSession()
+            danmaku.setForeground(false,videoPlayerState.positionMs)
+            playbackLifecycle.removeObserver(observer)
+        }
     }
 
     BackHandler {
