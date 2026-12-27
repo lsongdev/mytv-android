@@ -34,6 +34,12 @@ abstract class PlayerEngine(
 
     abstract fun prepare(request: PlaybackRequest)
 
+    /** Stop loading and discard the current media while keeping this engine reusable. */
+    open fun stop() {
+        resetMonitoring()
+        monitoringPaused = true
+    }
+
     abstract fun seekTo(positionMs: Long)
     abstract val positionMs: Long
     abstract val durationMs: Long
@@ -46,6 +52,7 @@ abstract class PlayerEngine(
     abstract fun pause()
 
     abstract fun setVideoSurfaceView(surfaceView: SurfaceView)
+    open fun clearVideoSurfaceView() {}
 
     private val onResolutionListeners = mutableListOf<(width: Int, height: Int) -> Unit>()
     private val onErrorListeners = mutableListOf<(error: PlaybackException?) -> Unit>()
@@ -159,7 +166,7 @@ abstract class PlayerEngine(
     }
 
     protected fun triggerCurrentPosition(newPosition: Long, playing: Boolean) {
-        if (!playing) {
+        if (!playing || monitoringPaused) {
             cutoffTimeoutJob?.cancel()
             cutoffTimeoutJob = null
             currentPosition = newPosition

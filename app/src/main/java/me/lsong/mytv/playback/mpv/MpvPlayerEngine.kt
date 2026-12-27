@@ -11,9 +11,9 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.jdtech.mpv.MPVLib
+import me.lsong.mytv.app.isMemoryConstrained
 import me.lsong.mytv.data.preferences.AppPreferences
 import kotlinx.coroutines.CoroutineScope
 
@@ -34,9 +34,8 @@ class MpvPlayerEngine(
     private val mpv: MPVLib = MPVLib.create(context)!!
 
     private val main = Handler(Looper.getMainLooper())
-    private var pendingUrl: String? = null
-    private var pendingStartMs: Long = 0
-    private var pendingPlayWhenReady: Boolean = true
+    private val constrained = context.isMemoryConstrained()
+    private var pendingRequest: PlaybackRequest? = null
     private var surfaceAttached = false
     @Volatile private var released = false
 
@@ -45,12 +44,8 @@ class MpvPlayerEngine(
 
     override var positionMs by mutableLongStateOf(0L); private set
     override var durationMs by mutableLongStateOf(0L); private set
-    private var bufferedMs by mutableLongStateOf(0L); private set
-    private var isPlaying by mutableStateOf(false); private set
-    private var isBuffering by mutableStateOf(false); private set
-    private var error by mutableStateOf<String?>(null); private set
-    private var hasStarted by mutableStateOf(false); private set
-    private var onEnded: () -> Unit = {}
+    private var isPlaying = false
+    private var hasStarted = false
     override var speed: Float = 1f
         set(value) {
             field = value
@@ -72,9 +67,6 @@ class MpvPlayerEngine(
 
         mpv.setOptionString("cache", "yes")
         mpv.setOptionString("demuxer-readahead-secs", "30")
-        // Bound buffering on memory-constrained Android TV boxes.
-        mpv.setOptionString("demuxer-max-bytes", "64MiB")
-        mpv.setOptionString("demuxer-max-back-bytes", "16MiB")
         mpv.setOptionString(
             "stream-lavf-o",
             "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2",
@@ -83,69 +75,78 @@ class MpvPlayerEngine(
         mpv.init()
         mpv.observeProperty("time-pos", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
         mpv.observeProperty("duration", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
-        mpv.observeProperty("demuxer-cache-time", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
         mpv.observeProperty("pause", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
         mpv.observeProperty("paused-for-cache", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
-        mpv.observeProperty("eof-reached", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
         mpv.addObserver(this)
     }
 
     override fun prepare(request: PlaybackRequest) {
         resetMonitoring()
-        val url = if (request.uri.startsWith("file:")) android.net.Uri.parse(request.uri).path ?: request.uri else request.uri
-        val startMs = request.startPositionMs
-        val playWhenReady = request.playWhenReady
-        mpv.setPropertyString("http-header-fields", request.headers.entries.joinToString(",") { "${it.key}: ${it.value}" })
-        error = null
         hasStarted = false
-        positionMs = 0; durationMs = 0; bufferedMs = 0
-        isBuffering = true
-        if (!surfaceAttached) {
-            pendingUrl = url; pendingStartMs = startMs
-            pendingPlayWhenReady = playWhenReady
-            return
-        }
-        doLoad(url, startMs, playWhenReady)
+        positionMs = request.startPositionMs
+        durationMs = 0
+        pendingRequest = request
+        loadPending()
     }
 
-    private fun doLoad(url: String, startMs: Long, playWhenReady: Boolean) {
+    private fun loadPending() {
+        val request = pendingRequest ?: return
+        if (!surfaceAttached) return
+        pendingRequest = null
         if (fileActive) pendingStopEndFiles++
         fileActive = true
-        // Start the watchdog only when a surface exists and mpv can load.
         triggerPrepared()
-        val startSec = (startMs / 1000.0).coerceAtLeast(0.0)
-        if (startSec > 0) {
-            mpv.command(arrayOf("loadfile", url, "replace", "0", "start=$startSec"))
-        } else {
-            mpv.command(arrayOf("loadfile", url, "replace"))
-        }
-        mpv.setPropertyString("pause", if (playWhenReady) "no" else "yes")
+        val url = if (request.uri.startsWith("file:")) android.net.Uri.parse(request.uri).path ?: request.uri else request.uri
+        mpv.setPropertyString("http-header-fields", request.headers.entries.joinToString(",") { "${it.key}: ${it.value}" })
+        val forwardMiB = if (request.live) { if (constrained) 32 else 48 } else { if (constrained) 48 else 64 }
+        val backMiB = if (request.live) 8 else if (constrained) 12 else 16
+        val options = mutableListOf("demuxer-max-bytes=${forwardMiB}MiB","demuxer-max-back-bytes=${backMiB}MiB")
+        if (request.live) options += "cache-secs=${if (constrained) 30 else 45}"
+        if (request.startPositionMs > 0 && !request.live) options += "start=${request.startPositionMs / 1000.0}"
+        mpv.setPropertyString("pause",if (request.playWhenReady) "no" else "yes")
+        mpv.command(arrayOf("loadfile",url,"replace","-1",options.joinToString(",")))
     }
 
-    override fun seekTo(ms: Long) {
-        mpv.command(arrayOf("seek", (ms / 1000.0).coerceAtLeast(0.0).toString(), "absolute"))
-    }
-
-    fun togglePlay() {
-        mpv.setPropertyString("pause", if (isPlaying) "yes" else "no")
+    override fun seekTo(positionMs: Long) {
+        val target = positionMs.coerceAtLeast(0)
+        this.positionMs = target
+        pendingRequest?.let { pendingRequest = it.copy(startPositionMs = target); return }
+        mpv.command(arrayOf("seek",(target / 1000.0).toString(),"absolute"))
     }
 
     override fun setDisplayAspectRatio(ratio: Float?) {
         if (!released) mpv.setPropertyString("video-aspect-override",ratio?.toString() ?: "no")
     }
-    override fun play() { triggerResumed(); if (!released) mpv.setPropertyString("pause", "no") }
-    override fun pause() { triggerPaused(); if (!released) mpv.setPropertyString("pause", "yes") }
 
-    fun seekToLiveEdge() {}
+    override fun play() {
+        triggerResumed()
+        pendingRequest = pendingRequest?.copy(playWhenReady = true)
+        if (!released) mpv.setPropertyString("pause","no")
+    }
 
-    fun syncProgress() { /* MPV 走属性回调推送，无需主动拉取 */ }
+    override fun pause() {
+        triggerPaused()
+        pendingRequest = pendingRequest?.copy(playWhenReady = false)
+        if (!released) mpv.setPropertyString("pause","yes")
+    }
+
+    override fun stop() {
+        super.stop()
+        pendingRequest = null
+        isPlaying = false
+        if (fileActive) {
+            fileActive = false
+            pendingStopEndFiles++
+            mpv.command(arrayOf("stop"))
+        }
+    }
 
     override fun release() {
         if (released) return
         released = true
-        attachedView?.holder?.removeCallback(surfaceCallback)
-        if (surfaceAttached) { mpv.setOptionString("force-window", "no"); mpv.setPropertyString("vo", "null"); mpv.detachSurface(); surfaceAttached = false }
+        clearVideoSurfaceView()
         mpv.removeObserver(this)
+        main.removeCallbacksAndMessages(null)
         super.release()
         val player = mpv
         Thread({
@@ -160,23 +161,20 @@ class MpvPlayerEngine(
             if (released) return@post
             when (property) {
                 "pause" -> isPlaying = !value
-                "paused-for-cache" -> { isBuffering = value; triggerBuffering(value) }
-                "eof-reached" -> if (value) onEnded()
+                "paused-for-cache" -> if (fileActive && pendingStopEndFiles == 0) triggerBuffering(value)
             }
         }
     }
     override fun eventProperty(property: String, value: Double) {
         main.post {
-            if (released) return@post
+            if (released || !fileActive || pendingRequest != null || pendingStopEndFiles > 0) return@post
             when (property) {
                 "time-pos" -> {
-                    if (!fileActive || pendingUrl != null) return@post
-                    positionMs = (value * 1000).toLong().coerceAtLeast(0)
-                    if (!hasStarted && value > 0) { hasStarted = true; isBuffering = false; triggerReady() }
-                    triggerCurrentPosition(positionMs, isPlaying)
+                    if (hasStarted || value > 0) positionMs = (value * 1000).toLong().coerceAtLeast(0)
+                    if (!hasStarted && value > 0) { hasStarted = true; triggerReady() }
+                    triggerCurrentPosition(positionMs,isPlaying)
                 }
                 "duration" -> durationMs = (value * 1000).toLong().coerceAtLeast(0)
-                "demuxer-cache-time" -> bufferedMs = (value * 1000).toLong().coerceAtLeast(0)
             }
         }
     }
@@ -185,15 +183,17 @@ class MpvPlayerEngine(
         // Position can stay at zero (or be unavailable) for live streams.
         // mpv's playback-restart event is a better initial readiness signal.
         if (eventId == MPVLib.MpvEvent.MPV_EVENT_PLAYBACK_RESTART) main.post {
-            if (!released && fileActive && !hasStarted) {
+            if (!released && fileActive && pendingRequest == null && !hasStarted) {
+                // A completed start also clears counts for replacements skipped by mpv.
+                pendingStopEndFiles = 0
                 hasStarted = true
-                isBuffering = false
                 triggerReady()
             }
         }
         if (eventId == MPVLib.MpvEvent.MPV_EVENT_END_FILE) main.post {
             if (released) return@post
             if (pendingStopEndFiles > 0) { pendingStopEndFiles--; return@post }
+            if (!fileActive) return@post
             fileActive = false
             if (!hasStarted) triggerError(PlaybackException("MPV_LOAD_FAILED", 10004))
         }
@@ -202,30 +202,44 @@ class MpvPlayerEngine(
     private var attachedView: SurfaceView? = null
     private val surfaceCallback = object : SurfaceHolder.Callback {
         override fun surfaceCreated(holder: SurfaceHolder) {
-            if (released || surfaceAttached) return
+            if (released || surfaceAttached || holder !== attachedView?.holder || !holder.surface.isValid) return
             mpv.attachSurface(holder.surface)
-            mpv.setOptionString("force-window", "yes")
-            mpv.setPropertyString("vo", "gpu")
+            mpv.setOptionString("force-window","yes")
+            mpv.setPropertyString("vo","gpu")
             surfaceAttached = true
-            pendingUrl?.let { doLoad(it, pendingStartMs, pendingPlayWhenReady); pendingUrl = null }
+            val frame = holder.surfaceFrame
+            if (frame.width() > 0 && frame.height() > 0) surfaceChanged(holder,0,frame.width(),frame.height())
+            loadPending()
         }
+
         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-            if (!released) mpv.setPropertyString("android-surface-size", "${width}x$height")
+            if (!released && holder === attachedView?.holder) mpv.setPropertyString("android-surface-size","${width}x$height")
         }
+
         override fun surfaceDestroyed(holder: SurfaceHolder) {
-            if (released) return
-            surfaceAttached = false
-            mpv.setPropertyString("vo", "null")
-            mpv.setOptionString("force-window", "no")
-            mpv.detachSurface()
+            if (!released && holder === attachedView?.holder) detachSurface()
         }
     }
-    override fun setVideoSurfaceView(surfaceView: SurfaceView) {
-        if (attachedView === surfaceView) return
+
+    private fun detachSurface() {
+        if (!surfaceAttached) return
+        surfaceAttached = false
+        mpv.setPropertyString("vo","null")
+        mpv.setOptionString("force-window","no")
+        mpv.detachSurface()
+    }
+
+    override fun clearVideoSurfaceView() {
         attachedView?.holder?.removeCallback(surfaceCallback)
-        if (surfaceAttached) surfaceCallback.surfaceDestroyed(attachedView!!.holder)
+        attachedView = null
+        detachSurface()
+    }
+
+    override fun setVideoSurfaceView(surfaceView: SurfaceView) {
+        if (released || attachedView === surfaceView) return
+        clearVideoSurfaceView()
         attachedView = surfaceView
         surfaceView.holder.addCallback(surfaceCallback)
-        if (surfaceView.holder.surface.isValid) surfaceCallback.surfaceCreated(surfaceView.holder)
+        surfaceCallback.surfaceCreated(surfaceView.holder)
     }
 }

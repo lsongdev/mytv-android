@@ -19,6 +19,7 @@ import androidx.media3.common.util.Util
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DecoderReuseEvaluation
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
 import androidx.media3.exoplayer.ExoPlayer
@@ -31,6 +32,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import me.lsong.mytv.app.isMemoryConstrained
 import me.lsong.mytv.data.preferences.AppPreferences
 import androidx.media3.common.PlaybackException as Media3PlaybackException
 
@@ -39,14 +41,23 @@ class Media3PlayerEngine(
     private val context: Context,
     private val coroutineScope: CoroutineScope,
 ) : PlayerEngine(coroutineScope) {
+    private val constrained = context.isMemoryConstrained()
     private val videoPlayer = ExoPlayer.Builder(
         context,
         DefaultRenderersFactory(context).setExtensionRendererMode(EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
             .apply { if (AppPreferences.softwareDecode) setMediaCodecSelector(SoftwareFirstSelector) }
-    ).build().apply {
-        playWhenReady = true
-    }
+    ).setLoadControl(DefaultLoadControl.Builder()
+        .setBufferDurationsMsForStreaming(
+            if (constrained) 15_000 else 20_000,
+            if (constrained) 35_000 else DefaultLoadControl.DEFAULT_MAX_BUFFER_MS,
+            DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS,
+            DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS,
+        )
+        .setTargetBufferBytes((if (constrained) 24 else 40) * 1024 * 1024)
+        .setPrioritizeTimeOverSizeThresholdsForStreaming(true)
+        .build()
+    ).build()
 
     private val contentTypeAttempts = mutableMapOf<Int, Boolean>()
     private val liveWindowRetries = TimeWindowRetryBudget(maxRetries = 1, windowMs = 60_000L)
@@ -55,6 +66,8 @@ class Media3PlayerEngine(
 
     @OptIn(UnstableApi::class)
     private fun prepare(uri: Uri, contentType: Int? = null) {
+        updatePositionJob?.cancel()
+        updatePositionJob = null
         val dataSourceFactory =
             DefaultDataSource.Factory(context, DefaultHttpDataSource.Factory().apply {
                 setDefaultRequestProperties(request.headers)
@@ -96,8 +109,6 @@ class Media3PlayerEngine(
             videoPlayer.prepare()
             triggerPrepared()
         }
-        updatePositionJob?.cancel()
-        updatePositionJob = null
     }
 
     private val playerListener = object : Player.Listener {
@@ -106,6 +117,7 @@ class Media3PlayerEngine(
         }
 
         override fun onPlayerError(ex: Media3PlaybackException) {
+            if (request.uri.isEmpty()) return
             // 如果是直播加载位置错误，尝试重新播放
             if (ex.errorCode == Media3PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW &&
                 request.live && liveWindowRetries.tryAcquire()) {
@@ -137,23 +149,23 @@ class Media3PlayerEngine(
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
-            if (playbackState == Player.STATE_BUFFERING) {
-                triggerBuffering(true)
-            } else if (playbackState == Player.STATE_READY) {
-                triggerReady()
+            if (request.uri.isEmpty()) return
+            if (playbackState == Player.STATE_READY) triggerReady()
+            triggerBuffering(playbackState == Player.STATE_BUFFERING)
+        }
 
-                updatePositionJob?.cancel()
-                updatePositionJob = coroutineScope.launch {
-                    triggerCurrentPosition(-1, videoPlayer.isPlaying)
-                    while (true) {
-                        triggerCurrentPosition(videoPlayer.currentPosition, videoPlayer.isPlaying)
-                        delay(1000)
-                    }
-                }
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            updatePositionJob?.cancel()
+            updatePositionJob = null
+            if (!isPlaying || request.uri.isEmpty()) {
+                triggerCurrentPosition(-1,false)
+                return
             }
-
-            if (playbackState != Player.STATE_BUFFERING) {
-                triggerBuffering(false)
+            updatePositionJob = coroutineScope.launch {
+                while (true) {
+                    triggerCurrentPosition(videoPlayer.currentPosition,videoPlayer.isPlaying)
+                    delay(1000)
+                }
             }
         }
     }
@@ -219,6 +231,20 @@ class Media3PlayerEngine(
         if (AppPreferences.debugShowVideoPlayerMetadata) videoPlayer.addAnalyticsListener(eventLogger)
     }
 
+    override fun stop() {
+        super.stop()
+        request = PlaybackRequest("")
+        updatePositionJob?.cancel()
+        updatePositionJob = null
+        videoPlayer.pause()
+        videoPlayer.stop()
+        videoPlayer.clearMediaItems()
+    }
+
+    override fun clearVideoSurfaceView() {
+        videoPlayer.setVideoSurfaceView(null)
+    }
+
     override fun release() {
         videoPlayer.removeListener(playerListener)
         videoPlayer.removeAnalyticsListener(metadataListener)
@@ -246,11 +272,13 @@ class Media3PlayerEngine(
     override fun seekTo(positionMs: Long) { videoPlayer.seekTo(positionMs.coerceAtLeast(0)) }
 
     override fun play() {
+        request = request.copy(playWhenReady = true)
         triggerResumed()
         videoPlayer.play()
     }
 
     override fun pause() {
+        request = request.copy(playWhenReady = false)
         triggerPaused()
         videoPlayer.pause()
     }

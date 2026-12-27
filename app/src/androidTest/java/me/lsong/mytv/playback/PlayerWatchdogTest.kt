@@ -72,4 +72,35 @@ class PlayerWatchdogTest {
             AppPreferences.videoPlayerLoadTimeout = oldTimeout
         }
     }
+    @Test fun backgroundStopClearsWatchdogsAndResumedLoadGetsAFreshTimeout() = runBlocking<Unit> {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        AppPreferences.init(context)
+        val oldTimeout = AppPreferences.videoPlayerLoadTimeout
+        AppPreferences.videoPlayerLoadTimeout = 1000L
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        try {
+            withContext(Dispatchers.Main) {
+                val state = PlaybackState(Fake(scope))
+                var errors = 0
+                var stalls = 0
+                state.initialize()
+                state.onError { errors++ }
+                state.onCutoff { stalls++ }
+                state.prepare(PlaybackRequest("https://example.invalid/fixture"))
+                state.onHostStopped()
+                delay(1150)
+                assertEquals(0,errors)
+                assertEquals(0,stalls)
+                state.onHostResumed()
+                delay(1250)
+                assertEquals(1,errors)
+                assertEquals(0,stalls)
+                state.release()
+            }
+        } finally {
+            scope.cancel()
+            AppPreferences.videoPlayerLoadTimeout = oldTimeout
+        }
+    }
+
 }

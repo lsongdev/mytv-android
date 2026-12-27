@@ -13,7 +13,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 
@@ -24,6 +24,7 @@ import androidx.lifecycle.LifecycleEventObserver
 class PlaybackState(
     private val instance: PlayerEngine,
     private val defaultAspectRatioProvider: () -> Float? = { null },
+    initiallyForeground: Boolean = true,
 ) {
     /** 视频宽高比 */
     var aspectRatio by mutableFloatStateOf(16f / 9f)
@@ -42,45 +43,95 @@ class PlaybackState(
 
     private var playRequested by mutableStateOf(true)
     val isPaused get() = !playRequested
+    var isForeground by mutableStateOf(initiallyForeground)
+        private set
+
+    private var request: PlaybackRequest? = null
+    private var mediaAttached = false
+    private var savedDuration = 0L
+    private var surfaceView: SurfaceView? = null
 
     fun prepare(request: PlaybackRequest) {
+        if (isReleased) return
+        this.request = request
         error = null
-        isBuffering = true
+        savedDuration = 0
         playRequested = request.playWhenReady
-        instance.prepare(request)
-        if (request.playWhenReady) instance.play() else instance.pause()
+        if (isForeground) prepareMedia(request)
+    }
+
+    private fun prepareMedia(request: PlaybackRequest) {
+        mediaAttached = true
+        isBuffering = true
+        if (isPaused) instance.pause()
+        instance.prepare(request.copy(playWhenReady = playRequested))
+        if (this.request === request && playRequested && error == null) instance.play()
     }
 
     /** The engine can be stalled without producing an explicit player error. */
     fun reportFailure(reason: String) {
         error = reason
         isBuffering = false
-        playRequested = false
-        instance.pause()
+        pause()
     }
 
-    fun setSpeed(value: Float) { instance.speed = value }
-    fun setDisplayAspectRatio(ratio: Float?) = instance.setDisplayAspectRatio(ratio)
+    fun setSpeed(value: Float) { if (!isReleased) instance.speed = value }
+    fun setDisplayAspectRatio(ratio: Float?) { if (!isReleased) instance.setDisplayAspectRatio(ratio) }
 
-    val positionMs: Long get() = instance.positionMs
-    val durationMs: Long get() = instance.durationMs
-    fun seekTo(positionMs: Long) = instance.seekTo(positionMs.coerceAtLeast(0))
+    val positionMs: Long get() {
+        val start = request?.startPositionMs ?: 0
+        if (!mediaAttached) return start
+        val position = instance.positionMs.coerceAtLeast(0)
+        return if (position == 0L && (isBuffering || error != null)) start else position
+    }
+
+    val durationMs: Long get() = if (mediaAttached) instance.durationMs.takeIf { it > 0 } ?: savedDuration else savedDuration
+
+    fun seekTo(positionMs: Long) {
+        val target = positionMs.coerceAtLeast(0)
+        request = request?.copy(startPositionMs = target)
+        if (mediaAttached) instance.seekTo(target)
+    }
 
     fun play() {
         playRequested = true
-        instance.play()
+        if (mediaAttached) instance.play()
     }
 
     fun pause() {
         playRequested = false
-        instance.pause()
+        if (mediaAttached) instance.pause()
     }
 
-    internal fun onHostStopped() { instance.pause() }
-    internal fun onHostResumed() { if (playRequested) instance.play() }
+    private fun captureProgress() {
+        if (!mediaAttached) return
+        request?.takeUnless { it.live }?.let { request = it.copy(startPositionMs = positionMs) }
+        savedDuration = durationMs
+    }
+
+    internal fun onHostStopped() {
+        if (!isForeground || isReleased) return
+        isForeground = false
+        captureProgress()
+        if (mediaAttached) {
+            mediaAttached = false
+            instance.stop()
+        }
+        instance.clearVideoSurfaceView()
+        isBuffering = false
+    }
+
+    internal fun onHostResumed() {
+        if (isForeground || isReleased) return
+        isForeground = true
+        surfaceView?.let(instance::setVideoSurfaceView)
+        if (error == null) request?.let(::prepareMedia)
+    }
 
     fun setVideoSurfaceView(surfaceView: SurfaceView) {
-        instance.setVideoSurfaceView(surfaceView)
+        if (isReleased || this.surfaceView === surfaceView) return
+        this.surfaceView = surfaceView
+        if (isForeground) instance.setVideoSurfaceView(surfaceView)
     }
 
     private val onReadyListeners = mutableListOf<() -> Unit>()
@@ -102,6 +153,7 @@ class PlaybackState(
     fun initialize() {
         instance.initialize()
         instance.onResolution { width, height ->
+            if (!mediaAttached) return@onResolution
             val defaultAspectRatio = defaultAspectRatioProvider()
 
             if (defaultAspectRatio == null) {
@@ -111,6 +163,7 @@ class PlaybackState(
             }
         }
         instance.onError { ex ->
+            if (!mediaAttached) return@onError
             error = if (ex != null) "${ex.errorCodeName}(${ex.errorCode})"
             else null
             if (error != null) isBuffering = false
@@ -118,16 +171,18 @@ class PlaybackState(
             if (error != null) onErrorListeners.forEach { it.invoke() }
 
         }
-        instance.onReady { isBuffering = false; onReadyListeners.forEach { it.invoke() } }
-        instance.onBuffering { isBuffering = it; if (it) error = null }
-        instance.onPrepared { }
-        instance.onMetadata { metadata = it }
-        instance.onCutoff { onCutoffListeners.forEach { it.invoke() } }
+        instance.onReady { if (mediaAttached) { isBuffering = false; onReadyListeners.forEach { it.invoke() } } }
+        instance.onBuffering { if (mediaAttached) { isBuffering = it; if (it) error = null } }
+        instance.onMetadata { if (mediaAttached) metadata = it }
+        instance.onCutoff { if (mediaAttached && playRequested) onCutoffListeners.forEach { it.invoke() } }
     }
 
     fun release() {
         if (isReleased) return
+        captureProgress()
+        mediaAttached = false
         isReleased = true
+        surfaceView = null
         onReadyListeners.clear()
         onErrorListeners.clear()
         onCutoffListeners.clear()
@@ -146,6 +201,7 @@ fun rememberPlaybackState(
         PlaybackState(
             PlayerBackendFactory.create(context, coroutineScope),
             defaultAspectRatioProvider = defaultAspectRatioProvider,
+            initiallyForeground = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED),
         )
     }
 

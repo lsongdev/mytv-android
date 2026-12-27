@@ -22,3 +22,9 @@
 执行 `./gradlew :media:test :app:testDebugUnitTest :app:lintDebug :app:connectedDebugAndroidTest`。
 CI 覆盖 API 24 和 API 34；尚需真实电视硬件验证 HLS、RTSP、组播、不同芯片硬解与 MPV 表面重建。
 运营商 UDP/RTP 组播是否可用取决于网络与播放器后端，不能只靠 M3U 地址解析保证兼容。
+
+## 后台与缓冲
+
+Activity 进入后台时保存当前线路与点播进度，停止当前媒体并解绑 Surface。在同一 Activity 回到前台时复用播放器后端，直播回到当前直播位置，点播按保存位置、倍速和暂停状态重新准备。后台期间清除加载、缓冲和停滞计时，恢复时重新计时。
+
+Media3 低内存设备的流媒体缓冲目标为 24 MiB，其他设备为 40 MiB。启动和重缓冲门槛继续使用 Media3 默认值。为保留弱网余量，达到缓冲时间下限前允许超过字节目标。MPV 直播保留 32–48 MiB 前向缓存、8 MiB 回看缓存，点播保留 48–64 MiB 前向缓存、12–16 MiB 回看缓存。低内存设备由 Android 的低 RAM 标记或不超过 128 MiB 的应用堆等级判定。
