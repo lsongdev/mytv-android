@@ -20,7 +20,10 @@ class PlayerControlsTest {
 
     @Test fun progressTogglesPlaybackAndUpReachesCompactSpeed() {
         val player = Player()
-        val state = PlaybackState(player)
+        val state = PlaybackState(player).apply {
+            initialize()
+            prepare(PlaybackRequest("https://example.invalid/movie",startPositionMs = 30_000))
+        }
         var menu = false; var closed = false; var speeds = 0; var aspects = 0
         compose.setContent { TvTheme { PlayerControls(state,"测试影片",false,1f,
             { if (state.isPaused) state.play() else state.pause() }, { speeds++ }, { menu = true }, { closed = true },aspectRatioLabel = "原始",onAspectRatio = { aspects++ }) } }
@@ -63,7 +66,10 @@ class PlayerControlsTest {
 
     @Test fun liveProgressDoesNotSeekAndSharesFocusWithItsIndicator() {
         val player = Player()
-        val state = PlaybackState(player)
+        val state = PlaybackState(player).apply {
+            initialize()
+            prepare(PlaybackRequest("https://example.invalid/live",live = true))
+        }
         var switches = 0
         compose.setContent { TvTheme { PlayerControls(state,"直播频道",true,1f,
             { if (state.isPaused) state.play() else state.pause() }, {}, {}, {},
@@ -100,7 +106,7 @@ class PlayerControlsTest {
     private class Player : PlayerEngine(CoroutineScope(SupervisorJob() + Dispatchers.Main)) {
         override var positionMs = 30_000L
         override val durationMs = 120_000L
-        override fun prepare(request: PlaybackRequest) {}
+        override fun prepare(request: PlaybackRequest) { triggerReady() }
         override fun seekTo(positionMs: Long) { this.positionMs = positionMs }
         override fun play() {}
         override fun pause() {}

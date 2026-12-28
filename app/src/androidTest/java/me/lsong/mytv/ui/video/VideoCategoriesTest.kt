@@ -66,8 +66,15 @@ class VideoCategoriesTest {
         compose.runOnIdle { model = VideoLibraryViewModel(VideoCatalogRepository(repo,client,InMemoryCatalogIdentityStore())) }
         return model
     }
-    private fun awaitLoaded(model: VideoLibraryViewModel, category: String? = null) {
-        compose.waitUntil(5000) { model.state.value.categoryId == category && !model.state.value.loading && model.state.value.works.isNotEmpty() }
+    private fun openModel(repo: Repository, client: Client) = model(repo,client).also { model ->
+        compose.runOnIdle { model.menuOpened() }
+    }
+
+    private fun awaitLoaded(model: VideoLibraryViewModel, category: String? = null, filter: String? = null) {
+        compose.waitUntil(5000) {
+            val state = model.state.value
+            state.categoryId == category && state.filterId == filter && !state.loading && state.works.isNotEmpty()
+        }
     }
     private fun press(key: Key) { compose.onRoot().performKeyInput { pressKey(key) }; compose.waitForIdle() }
 
@@ -104,10 +111,10 @@ class VideoCategoriesTest {
     }
 
     @Test fun categoryBindingsPageIndependentlyAndDisabledSourcesDisappear() {
-        val repo = Repository(); val client = Client(); val model = model(repo,client)
+        val repo = Repository(); val client = Client(); val model = openModel(repo,client)
         compose.waitUntil(5000) { !model.categories.value.loading }
         compose.runOnIdle { model.selectCategory("category:MOVIE"); model.selectFilter("filter:MOVIE:动作") }
-        awaitLoaded(model,"category:MOVIE")
+        awaitLoaded(model,"category:MOVIE","filter:MOVIE:动作")
         assertEquals(3,model.state.value.providers.size)
         compose.runOnIdle { model.loadMore() }
         compose.waitUntil(5000) { !model.state.value.loading && model.state.value.works.size == 2 }
@@ -124,7 +131,7 @@ class VideoCategoriesTest {
     }
 
     @Test fun cachedCategoriesAndLatestPublishWhileCategoryRefreshIsSlow() {
-        val gate = CompletableDeferred<Unit>(); val client = Client(gate); val model = model(Repository(),client)
+        val gate = CompletableDeferred<Unit>(); val client = Client(gate); val model = openModel(Repository(),client)
         try {
             awaitLoaded(model)
             compose.waitUntil(5000) { model.categories.value.groups.any { it.kind == VideoKind.OTHER } }
@@ -137,21 +144,21 @@ class VideoCategoriesTest {
     }
 
     @Test fun lateResponseFromPreviousCategoryDoesNotReplaceSelection() {
-        val client = Client(lateMovie = true); val model = model(Repository(),client)
+        val client = Client(lateMovie = true); val model = openModel(Repository(),client)
         compose.waitUntil(5000) { !model.categories.value.loading }
         compose.runOnIdle { model.selectCategory("category:MOVIE") }
         compose.waitUntil(5000) { client.requests.any { it.second.categoryId == "1" } }
         compose.runOnIdle { model.selectFilter("filter:MOVIE:动作") }
-        awaitLoaded(model,"category:MOVIE")
+        awaitLoaded(model,"category:MOVIE","filter:MOVIE:动作")
         compose.waitUntil(5000) { client.lateCompleted }
         assertTrue(model.state.value.works.all { it.title.startsWith("动作片") })
         compose.runOnIdle { model.search("目标") }
-        compose.waitUntil(5000) { !model.state.value.loading }
+        compose.waitUntil(5000) { model.state.value.query == "目标" && !model.state.value.loading }
         assertNull(model.state.value.categoryId)
         assertTrue(client.requests.takeLast(3).all { it.second.categoryId == null && it.second.keyword == "目标" })
     }
     @Test fun broadGroupsUseBoundedBatchesAndRoundRobinProviders() {
-        val client = Client(large = true); val model = model(Repository(),client)
+        val client = Client(large = true); val model = openModel(Repository(),client)
         compose.waitUntil(5000) { !model.categories.value.loading }
         awaitLoaded(model)
         compose.runOnIdle { model.selectCategory("category:MOVIE") }
@@ -168,7 +175,7 @@ class VideoCategoriesTest {
     }
 
     @Test fun lateMetadataRetainsLoadedWorksAndDoesNotRestartCompletedPages() {
-        val gate = CompletableDeferred<Unit>(); val client = Client(slowB = gate); val model = model(Repository(),client)
+        val gate = CompletableDeferred<Unit>(); val client = Client(slowB = gate); val model = openModel(Repository(),client)
         try {
             compose.waitUntil(5000) { model.categories.value.loading && model.categories.value.groups.any { it.kind == VideoKind.MOVIE } }
             awaitLoaded(model)

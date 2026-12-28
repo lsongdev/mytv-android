@@ -84,7 +84,10 @@ class PlaybackMenuTest {
     @Test fun videoMenuUsesPlayingEpisodeAndRouteWithoutFetchingDetailsOrPlayingAnything() {
         val client = Client(); val repository = VideoCatalogRepository(Configuration(),client,InMemoryCatalogIdentityStore())
         lateinit var model: VideoLibraryViewModel
-        compose.runOnIdle { model = VideoLibraryViewModel(repository,ResourceProbeRepository(measure = { ResourceProbe.Measured(1,1024) })) }
+        compose.runOnIdle {
+            model = VideoLibraryViewModel(repository,ResourceProbeRepository(measure = { ResourceProbe.Measured(1,1024) }))
+            model.menuOpened()
+        }
         compose.waitUntil(5000) { !model.state.value.loading && !model.categories.value.loading }
         val playing = selection(); val drawer = ContentDrawerState(null)
         compose.runOnIdle { drawer.rememberVideoPlayback(playing,model.browseKey); model.search("其他影片") }

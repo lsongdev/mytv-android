@@ -60,7 +60,9 @@ class VideoIntegrationTest {
     }
     private class Client(private val hideBFromLatest: Boolean = false, private val ignoreBQuery: Boolean = false) : VideoCatalogProvider {
         val requested = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val categoryRequests = java.util.concurrent.CopyOnWriteArrayList<String>()
         override suspend fun categories(source: ProviderConfig, force: Boolean): List<ProviderVideoCategory> {
+            categoryRequests += source.id
             if (source.id == "failed") error("offline")
             return listOf(ProviderVideoCategory(ProviderRecordRef(source.id,if (source.id == "a") "10" else "90"),"源内分类"))
         }
@@ -84,10 +86,14 @@ class VideoIntegrationTest {
         compose.runOnIdle { model = VideoLibraryViewModel(VideoCatalogRepository(Repository(), client, InMemoryCatalogIdentityStore()), ResourceProbeRepository(measure = { ResourceProbe.Measured(240, 2 * 1024 * 1024) })) }
         return model
     }
+    private fun openModel(client: Client) = createModel(client).also { model ->
+        compose.runOnIdle { model.menuOpened() }
+    }
+
     private fun click(tag: String) { compose.onNodeWithTag(tag).performSemanticsAction(SemanticsActions.OnClick) { it() }; compose.waitForIdle() }
 
     @Test fun failedAndDisabledProvidersDoNotBlockMergedResults() {
-        val client = Client(); val model = createModel(client)
+        val client = Client(); val model = openModel(client)
         compose.waitUntil(10_000) { model.state.value.providers.size == 3 && !model.state.value.loading }
         assertEquals(1, model.state.value.works.size)
         assertEquals(2, model.state.value.works.single().providerCount)
@@ -99,16 +105,16 @@ class VideoIntegrationTest {
     }
 
     @Test fun searchExcludesUnrelatedResultsFromAProviderThatIgnoresTheQuery() {
-        val model = createModel(Client(ignoreBQuery = true))
+        val model = openModel(Client(ignoreBQuery = true))
         compose.waitUntil(10_000) { model.state.value.providers.size == 3 && !model.state.value.loading }
         compose.runOnIdle { model.search("目标影片") }
-        compose.waitUntil(10_000) { !model.state.value.loading }
+        compose.waitUntil(10_000) { model.state.value.query == "目标影片" && !model.state.value.loading }
         assertEquals(listOf("目标影片"), model.state.value.works.map { it.title })
         assertEquals(1, model.state.value.works.single().providerCount)
     }
 
     @Test fun openingAWorkFindsMatchingResourcesOutsideTheOtherProvidersLatestPage() {
-        val model = createModel(Client(hideBFromLatest = true))
+        val model = openModel(Client(hideBFromLatest = true))
         compose.waitUntil(10_000) { model.state.value.providers.size == 3 && !model.state.value.loading }
         val work = model.state.value.works.first { it.title == "聚合测试剧" }
         assertEquals(1, work.providerCount)
@@ -127,8 +133,12 @@ class VideoIntegrationTest {
         var closed = false
         compose.setContent { TvTheme { ContentDrawer(LiveCatalog(), null, drawer, {}, { closed = true }, {}, videoLibrary = model, onPlayVideo = played::add) } }
         compose.waitUntil(10_000) { model.configured.value.size == 4 }
+        compose.onNodeWithTag("drawer-entry:live").assertIsFocused()
+        assertTrue(client.requested.isEmpty())
+        assertTrue(client.categoryRequests.isEmpty())
         click("drawer-entry:videos")
-        compose.waitUntil(10_000) { !model.state.value.loading && model.state.value.works.isNotEmpty() }
+        compose.waitUntil(10_000) { !model.state.value.loading && model.state.value.works.isNotEmpty() && !model.categories.value.loading }
+        assertTrue(client.categoryRequests.containsAll(listOf("a","b")))
         val work = model.state.value.works.single()
         click("vod-work:${work.id}")
         compose.waitUntil(10_000) { !model.state.value.detailsLoading && model.state.value.details?.parts?.size == 2 }
