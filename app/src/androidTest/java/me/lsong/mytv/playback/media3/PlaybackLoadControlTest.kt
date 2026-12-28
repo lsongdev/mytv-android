@@ -21,6 +21,7 @@ import androidx.media3.extractor.ExtractorOutput
 import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.extractor.PositionHolder
 import androidx.test.platform.app.InstrumentationRegistry
+import me.lsong.mytv.app.playbackMemory
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
@@ -29,7 +30,7 @@ import org.junit.Test
 @OptIn(UnstableApi::class)
 class PlaybackLoadControlTest {
     @Test fun stopsAtTheByteTargetWithShortOrInvalidBufferedDuration() {
-        val budget = PlaybackBufferBudget(constrained = true)
+        val budget = PlaybackBufferBudget(constrained = true,heapMiB = 160)
         val control = PlaybackLoadControl(budget)
         val player = PlayerId.UNSET
         control.onPrepared(player)
@@ -53,7 +54,8 @@ class PlaybackLoadControlTest {
 
     @Test fun oneExtractorBatchCannotOverrunTheEmergencyBudget() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
-        val budget = PlaybackBufferBudget(constrained = true)
+        val memory = instrumentation.targetContext.playbackMemory()
+        val budget = PlaybackBufferBudget(constrained = true,heapMiB = memory.heapMiB)
         val control = PlaybackLoadControl(budget)
         val failed = CountDownLatch(1)
         var error: PlaybackException? = null
@@ -76,7 +78,8 @@ class PlaybackLoadControlTest {
         }
         try {
             assertTrue("Sample allocation error was not delivered",failed.await(10,TimeUnit.SECONDS))
-            assertTrue(generateSequence(error as Throwable?) { it.cause }.any { it is PlaybackBufferLimitExceeded })
+            val causes = generateSequence<Throwable>(error) { it.cause }.toList()
+            assertTrue("Expected a sample buffer limit error, got $causes",causes.any { it is PlaybackBufferLimitExceeded })
             assertEquals(budget.emergencyBytes,control.peakAllocatedBytes)
         } finally {
             instrumentation.runOnMainSync { exoPlayer.release() }

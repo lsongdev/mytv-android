@@ -15,13 +15,18 @@ import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import java.io.IOException
 
-internal data class PlaybackBufferBudget(val constrained: Boolean) {
-    val emergencyBytes = (if (constrained) 40 else 64) * MIB
+internal class PlaybackBufferBudget(val constrained: Boolean, heapMiB: Int) {
+    private val emergencyMiB = minOf(if (constrained) 40 else 64,(heapMiB / 2).coerceAtLeast(1))
+    val emergencyBytes = emergencyMiB * MIB
 
-    fun targetBytes(live: Boolean) = when {
-        constrained && live -> 24 * MIB
-        constrained || live -> 32 * MIB
-        else -> 40 * MIB
+    fun targetBytes(live: Boolean): Int {
+        val nominalMiB = when {
+            constrained && live -> 24
+            constrained || live -> 32
+            else -> 40
+        }
+        val headroomMiB = if (live) emergencyMiB * 2 / 3 else emergencyMiB * 4 / 5
+        return minOf(nominalMiB * MIB,headroomMiB.coerceAtLeast(1) * MIB)
     }
 
     private companion object { const val MIB = 1024 * 1024 }

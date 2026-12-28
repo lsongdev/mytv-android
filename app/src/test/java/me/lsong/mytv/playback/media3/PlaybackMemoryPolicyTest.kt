@@ -16,12 +16,16 @@ class PlaybackMemoryPolicyTest {
     }
 
     @Test fun budgetsLeaveHeadroomForAnInFlightLoad() {
-        val compact = PlaybackBufferBudget(constrained = true)
-        val typical = PlaybackBufferBudget(constrained = false)
+        val compact = PlaybackBufferBudget(constrained = true,heapMiB = 160)
+        val typical = PlaybackBufferBudget(constrained = false,heapMiB = 256)
         assertTrue(compact.targetBytes(live = true) < compact.targetBytes(live = false))
         assertTrue(typical.targetBytes(live = true) < typical.targetBytes(live = false))
         assertTrue(compact.targetBytes(live = false) < compact.emergencyBytes)
         assertTrue(compact.emergencyBytes < typical.emergencyBytes)
+        val smallHeap = PlaybackBufferBudget(constrained = true,heapMiB = 48)
+        assertEquals(24 * 1024 * 1024,smallHeap.emergencyBytes)
+        assertEquals(16 * 1024 * 1024,smallHeap.targetBytes(live = true))
+        assertTrue(smallHeap.targetBytes(live = false) in (16 * 1024 * 1024 + 1) until smallHeap.emergencyBytes)
     }
 
     private fun frame(second: Int, rendered: Int = second * 25, queued: Int = second * 25,

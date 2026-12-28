@@ -6,10 +6,15 @@ import android.content.Context
 internal fun Context.isMemoryConstrained(): Boolean =
     getSystemService(ActivityManager::class.java)?.let { it.isLowRamDevice || it.memoryClass <= 128 } ?: false
 
-internal fun Context.needsSmallPlaybackBuffer(): Boolean {
-    val manager = getSystemService(ActivityManager::class.java) ?: return false
-    val memory = ActivityManager.MemoryInfo().also(manager::getMemoryInfo)
-    return needsSmallPlaybackBuffer(manager.isLowRamDevice,manager.memoryClass,memory.totalMem)
+internal data class PlaybackMemory(val constrained: Boolean, val heapMiB: Int)
+
+internal fun Context.playbackMemory(): PlaybackMemory {
+    val runtimeHeapMiB = (Runtime.getRuntime().maxMemory() / (1024 * 1024)).toInt()
+    val manager = getSystemService(ActivityManager::class.java)
+    val heapMiB = minOf(runtimeHeapMiB,manager?.memoryClass?.takeIf { it > 0 } ?: runtimeHeapMiB)
+    val memory = ActivityManager.MemoryInfo()
+    manager?.getMemoryInfo(memory)
+    return PlaybackMemory(needsSmallPlaybackBuffer(manager?.isLowRamDevice == true,heapMiB,memory.totalMem),heapMiB)
 }
 
 internal fun needsSmallPlaybackBuffer(lowRam: Boolean, heapMiB: Int, physicalBytes: Long): Boolean =

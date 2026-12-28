@@ -37,7 +37,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import me.lsong.mytv.app.needsSmallPlaybackBuffer
+import me.lsong.mytv.app.playbackMemory
 import me.lsong.mytv.data.preferences.AppPreferences
 import androidx.media3.common.PlaybackException as Media3PlaybackException
 
@@ -46,7 +46,8 @@ class Media3PlayerEngine(
     private val context: Context,
     private val coroutineScope: CoroutineScope,
 ) : PlayerEngine(coroutineScope) {
-    private val loadControl = PlaybackLoadControl(PlaybackBufferBudget(context.needsSmallPlaybackBuffer()))
+    private val memory = context.playbackMemory()
+    private val loadControl = PlaybackLoadControl(PlaybackBufferBudget(memory.constrained,memory.heapMiB))
     private val videoPlayer = ExoPlayer.Builder(
         context,
         DefaultRenderersFactory(context).setExtensionRendererMode(EXTENSION_RENDERER_MODE_ON)
