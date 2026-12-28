@@ -7,19 +7,24 @@ import me.lsong.mytv.domain.playback.PlaybackRequest
 
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
+import android.util.Log
+import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
+import androidx.media3.common.Timeline
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.util.Util
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DecoderReuseEvaluation
-import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DecoderCounters
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
 import androidx.media3.exoplayer.ExoPlayer
@@ -32,7 +37,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import me.lsong.mytv.app.isMemoryConstrained
+import me.lsong.mytv.app.needsSmallPlaybackBuffer
 import me.lsong.mytv.data.preferences.AppPreferences
 import androidx.media3.common.PlaybackException as Media3PlaybackException
 
@@ -41,33 +46,36 @@ class Media3PlayerEngine(
     private val context: Context,
     private val coroutineScope: CoroutineScope,
 ) : PlayerEngine(coroutineScope) {
-    private val constrained = context.isMemoryConstrained()
+    private val loadControl = PlaybackLoadControl(PlaybackBufferBudget(context.needsSmallPlaybackBuffer()))
     private val videoPlayer = ExoPlayer.Builder(
         context,
         DefaultRenderersFactory(context).setExtensionRendererMode(EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
             .apply { if (AppPreferences.softwareDecode) setMediaCodecSelector(SoftwareFirstSelector) }
-    ).setLoadControl(DefaultLoadControl.Builder()
-        .setBufferDurationsMsForStreaming(
-            if (constrained) 15_000 else 20_000,
-            if (constrained) 35_000 else DefaultLoadControl.DEFAULT_MAX_BUFFER_MS,
-            DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS,
-            DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS,
-        )
-        .setTargetBufferBytes((if (constrained) 24 else 40) * 1024 * 1024)
-        .setPrioritizeTimeOverSizeThresholdsForStreaming(true)
-        .build()
-    ).build()
+    ).setLoadControl(loadControl).build()
 
     private val contentTypeAttempts = mutableMapOf<Int, Boolean>()
     private val liveWindowRetries = TimeWindowRetryBudget(maxRetries = 1, windowMs = 60_000L)
-    private var updatePositionJob: Job? = null
+    private var sampleJob: Job? = null
+    private val frameWatchdog = VideoFrameWatchdog()
+    private var lastCounters: DecoderCounters? = null
+    private var surfaceView: SurfaceView? = null
+    private var mediaGeneration = 0L
+    private var preparedAt = 0L
+    private var firstFrameReported = false
+    private val surfaceCallback = object : SurfaceHolder.Callback {
+        override fun surfaceCreated(holder: SurfaceHolder) = frameWatchdog.reset()
+        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+        override fun surfaceDestroyed(holder: SurfaceHolder) = frameWatchdog.reset()
+    }
     private var request = PlaybackRequest("")
 
     @OptIn(UnstableApi::class)
     private fun prepare(uri: Uri, contentType: Int? = null) {
-        updatePositionJob?.cancel()
-        updatePositionJob = null
+        stopSampling()
+        mediaGeneration++
+        preparedAt = SystemClock.elapsedRealtime()
+        firstFrameReported = false
         val dataSourceFactory =
             DefaultDataSource.Factory(context, DefaultHttpDataSource.Factory().apply {
                 setDefaultRequestProperties(request.headers)
@@ -77,10 +85,11 @@ class Media3PlayerEngine(
                 setAllowCrossProtocolRedirects(true)
             })
 
-        val mediaItem = MediaItem.Builder().setUri(uri).setMimeType(request.mimeType).build()
+        val mediaItem = MediaItem.Builder().setUri(uri).setMimeType(request.mimeType)
+            .setMediaId(mediaGeneration.toString()).setTag(request.live).build()
         val mediaSource = when (val type = contentType ?: Util.inferContentTypeForUriAndMimeType(uri, request.mimeType)) {
             C.CONTENT_TYPE_HLS -> {
-                HlsMediaSource.Factory(dataSourceFactory).createMediaSource(mediaItem)
+                HlsMediaSource.Factory(dataSourceFactory).setLoadErrorHandlingPolicy(PlaybackLoadErrorPolicy).createMediaSource(mediaItem)
             }
 
             C.CONTENT_TYPE_RTSP -> {
@@ -88,7 +97,10 @@ class Media3PlayerEngine(
             }
 
             C.CONTENT_TYPE_OTHER -> {
-                ProgressiveMediaSource.Factory(dataSourceFactory).createMediaSource(mediaItem)
+                ProgressiveMediaSource.Factory(dataSourceFactory)
+                    .setContinueLoadingCheckIntervalBytes(512 * 1024)
+                    .setLoadErrorHandlingPolicy(PlaybackLoadErrorPolicy)
+                    .createMediaSource(mediaItem)
             }
 
             else -> {
@@ -108,6 +120,7 @@ class Media3PlayerEngine(
             if (request.live) videoPlayer.seekToDefaultPosition() else videoPlayer.seekTo(request.startPositionMs)
             videoPlayer.prepare()
             triggerPrepared()
+            startSampling()
         }
     }
 
@@ -118,6 +131,7 @@ class Media3PlayerEngine(
 
         override fun onPlayerError(ex: Media3PlaybackException) {
             if (request.uri.isEmpty()) return
+            stopSampling()
             // 如果是直播加载位置错误，尝试重新播放
             if (ex.errorCode == Media3PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW &&
                 request.live && liveWindowRetries.tryAcquire()) {
@@ -126,6 +140,7 @@ class Media3PlayerEngine(
                 triggerPrepared()
                 videoPlayer.seekToDefaultPosition()
                 videoPlayer.prepare()
+                startSampling()
             } else if (ex.errorCode == Media3PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
                 triggerError(PlaybackException(ex.errorCodeName, ex.errorCode))
             }
@@ -142,9 +157,9 @@ class Media3PlayerEngine(
                     }
                 }
             } else {
-                triggerError(
-                    PlaybackException(ex.errorCodeName, ex.errorCode)
-                )
+                val overBudget = generateSequence(ex.cause) { it.cause }.any { it is PlaybackBufferLimitExceeded }
+                if (overBudget) logSample("buffer-limit")
+                triggerError(PlaybackException(if (overBudget) "PLAYBACK_BUFFER_LIMIT" else ex.errorCodeName,ex.errorCode))
             }
         }
 
@@ -155,27 +170,93 @@ class Media3PlayerEngine(
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            updatePositionJob?.cancel()
-            updatePositionJob = null
-            if (!isPlaying || request.uri.isEmpty()) {
+            if (isPlaying) startSampling()
+            else {
+                frameWatchdog.reset()
                 triggerCurrentPosition(-1,false)
-                return
             }
-            updatePositionJob = coroutineScope.launch {
-                while (true) {
-                    triggerCurrentPosition(videoPlayer.currentPosition,videoPlayer.isPlaying)
-                    delay(1000)
+        }
+
+        override fun onTracksChanged(tracks: Tracks) = frameWatchdog.reset()
+
+        override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo,newPosition: Player.PositionInfo,reason: Int) =
+            frameWatchdog.reset()
+    }
+
+    private fun startSampling() {
+        if (sampleJob?.isActive == true || !request.playWhenReady || request.uri.isEmpty()) return
+        sampleJob = coroutineScope.launch {
+            var lastLog = SystemClock.elapsedRealtime()
+            while (true) {
+                val now = SystemClock.elapsedRealtime()
+                val position = videoPlayer.currentPosition
+                val playing = videoPlayer.isPlaying
+                val counters = videoPlayer.videoDecoderCounters
+                if (lastCounters !== counters) {
+                    lastCounters = counters
+                    frameWatchdog.reset()
                 }
+                counters?.ensureUpdated()
+                val view = surfaceView
+                val expected = playing && videoPlayer.playbackState == Player.STATE_READY &&
+                    videoPlayer.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO) &&
+                    view?.isShown == true && view.isAttachedToWindow && view.holder.surface.isValid
+                val stalled = frameWatchdog.sample(if (expected && counters != null) VideoFrameWatchdog.Sample(
+                    now,position,counters.renderedOutputBufferCount,counters.queuedInputBufferCount,counters.droppedBufferCount,
+                    loadControl.allocatedBytes >= loadControl.budget.targetBytes(request.live) && videoPlayer.totalBufferedDuration < 500,
+                ) else null)
+                if (stalled) {
+                    logSample("video-stall")
+                    triggerCutoff()
+                    return@launch
+                }
+                triggerCurrentPosition(position,playing)
+                if (now - lastLog >= 15_000) {
+                    logSample("sample")
+                    lastLog = now
+                }
+                if (videoPlayer.playbackState == Player.STATE_ENDED) return@launch
+                delay(1000)
             }
         }
     }
 
+    private fun stopSampling() {
+        sampleJob?.cancel()
+        sampleJob = null
+        lastCounters = null
+        frameWatchdog.reset()
+    }
+
+    private fun logSample(event: String) {
+        val counters = videoPlayer.videoDecoderCounters
+        counters?.ensureUpdated()
+        Log.i("MyTVPlayback","event=$event live=${request.live} " +
+            "constrained=${loadControl.budget.constrained} positionMs=${videoPlayer.currentPosition} " +
+            "bufferedMs=${videoPlayer.totalBufferedDuration} bytes=${loadControl.allocatedBytes} " +
+            "peakBytes=${loadControl.peakAllocatedBytes} targetBytes=${loadControl.budget.targetBytes(request.live)} " +
+            "rendered=${counters?.renderedOutputBufferCount ?: 0} queued=${counters?.queuedInputBufferCount ?: 0} " +
+            "dropped=${counters?.droppedBufferCount ?: 0} buffering=${videoPlayer.playbackState == Player.STATE_BUFFERING} " +
+            "playing=${videoPlayer.isPlaying}")
+    }
+
     private val metadataListener = @UnstableApi object : AnalyticsListener {
+        override fun onRenderedFirstFrame(eventTime: AnalyticsListener.EventTime, output: Any, renderTimeMs: Long) {
+            if (request.uri.isEmpty() || firstFrameReported || renderTimeMs < preparedAt ||
+                eventTime.windowIndex !in 0 until eventTime.timeline.windowCount ||
+                eventTime.timeline.getWindow(eventTime.windowIndex,Timeline.Window())
+                    .mediaItem.mediaId != mediaGeneration.toString()) return
+            firstFrameReported = true
+            frameWatchdog.reset()
+            logSample("first-frame-${renderTimeMs - preparedAt}ms")
+        }
+
         override fun onVideoInputFormatChanged(
             eventTime: AnalyticsListener.EventTime,
             format: Format,
             decoderReuseEvaluation: DecoderReuseEvaluation?,
         ) {
+            frameWatchdog.reset()
             metadata = metadata.copy(
                 videoMimeType = format.sampleMimeType ?: "",
                 videoWidth = format.width,
@@ -234,14 +315,16 @@ class Media3PlayerEngine(
     override fun stop() {
         super.stop()
         request = PlaybackRequest("")
-        updatePositionJob?.cancel()
-        updatePositionJob = null
+        stopSampling()
         videoPlayer.pause()
         videoPlayer.stop()
         videoPlayer.clearMediaItems()
     }
 
     override fun clearVideoSurfaceView() {
+        surfaceView?.holder?.removeCallback(surfaceCallback)
+        surfaceView = null
+        frameWatchdog.reset()
         videoPlayer.setVideoSurfaceView(null)
     }
 
@@ -249,7 +332,9 @@ class Media3PlayerEngine(
         videoPlayer.removeListener(playerListener)
         videoPlayer.removeAnalyticsListener(metadataListener)
         videoPlayer.removeAnalyticsListener(eventLogger)
-        updatePositionJob?.cancel()
+        stopSampling()
+        surfaceView?.holder?.removeCallback(surfaceCallback)
+        surfaceView = null
         videoPlayer.release()
         super.release()
     }
@@ -269,21 +354,31 @@ class Media3PlayerEngine(
 
     override val positionMs: Long get() = videoPlayer.currentPosition
     override val durationMs: Long get() = videoPlayer.duration.coerceAtLeast(0)
-    override fun seekTo(positionMs: Long) { videoPlayer.seekTo(positionMs.coerceAtLeast(0)) }
+    override fun seekTo(positionMs: Long) {
+        frameWatchdog.reset()
+        videoPlayer.seekTo(positionMs.coerceAtLeast(0))
+        startSampling()
+    }
 
     override fun play() {
         request = request.copy(playWhenReady = true)
         triggerResumed()
         videoPlayer.play()
+        startSampling()
     }
 
     override fun pause() {
         request = request.copy(playWhenReady = false)
         triggerPaused()
+        stopSampling()
         videoPlayer.pause()
     }
 
     override fun setVideoSurfaceView(surfaceView: SurfaceView) {
+        this.surfaceView?.holder?.removeCallback(surfaceCallback)
+        this.surfaceView = surfaceView
+        surfaceView.holder.addCallback(surfaceCallback)
+        frameWatchdog.reset()
         videoPlayer.setVideoSurfaceView(surfaceView)
     }
 }

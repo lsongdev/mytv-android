@@ -35,6 +35,7 @@ fi
 "${adb_command[@]}" shell dumpsys gfxinfo "$package" framestats > "$checkpoint/gfxinfo.txt"
 pid=$("${adb_command[@]}" shell pidof -s "$package" | tr -d '\r' || true)
 if [[ $pid =~ ^[0-9]+$ ]]; then
+    "${adb_command[@]}" logcat -d --pid="$pid" -s 'MyTVPlayback:I' '*:S' > "$checkpoint/media3-buffer.txt"
     "${adb_command[@]}" logcat -d --pid="$pid" -s 'EventLogger:D' '*:S' |
         awk '/renderedFirstFrame|droppedFrames|state.*BUFFERING/' > "$checkpoint/media3.txt"
 fi
